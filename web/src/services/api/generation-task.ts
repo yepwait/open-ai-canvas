@@ -5,7 +5,9 @@ import { audioVoiceRequest, normalizeAudioFormatForConfig, normalizeAudioVoiceFo
 import { imageParameterRequest } from "@/lib/image-parameters";
 import { getMediaBlob } from "@/services/file-storage";
 import { getImageBlob } from "@/services/image-storage";
-import { resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { uploadImageSingleflight } from "@/services/image-upload-singleflight";
+import { assertCurrentUserSession, captureUserSession } from "@/lib/user-scope";
+import { resourceIdFromStorageKey, resourceStorageKey, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
 import { createGenerationTask, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
 import { modelCapabilityConfigFor, referenceMediaLimitError } from "@/lib/model-capabilities";
 import { grokImagePromptLimitError } from "@/lib/grok-image-prompt-limit";
@@ -106,7 +108,7 @@ export async function runBackendGenerationTask(
     throwIfAborted(signal);
     assertClientPromptLimit(mode, prompt, config, metadata);
     assertBackendRuntimeConfigured(config, mode);
-    const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask });
+    const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask, signal });
     throwIfAborted(signal);
     return createAndWaitGenerationTask(
         { projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, thinkingLevel, clientOperationId, retryOf, attemptGroupId },
@@ -254,7 +256,8 @@ async function prepareGenerationReferences({
     referenceVideos = [],
     referenceAudios = [],
     mask,
-}: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask">): Promise<PreparedGenerationReferences> {
+    signal,
+}: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask" | "signal">): Promise<PreparedGenerationReferences> {
     if (mode === "video" && (referenceVideos.length > 0 || referenceAudios.length > 0) && !logicalModelIDForConfig(config) && !resolveGenerationWorkflowExecution(config, mode)) {
         const references = modelCapabilityConfigFor(config, config.model).video?.references;
         if (references) {
@@ -276,11 +279,11 @@ async function prepareGenerationReferences({
     const preferArkAssetUrl = mode === "video" && usesArkVideoAssetReference(config);
     const requiresAudioReference = mode === "audio" && (config.audioMode === "unified_edit" || (config.audioMode !== "tts" && referenceAudios.length > 0));
     if (requiresAudioReference && referenceAudios.length === 0) throw new Error("全能配音需要连接参考音频；请检查音频是否已连接，或切换为文本朗读");
-    const preparedImages = await Promise.all(referenceImages.map((image) => prepareBackendImageReference(image, preferArkAssetUrl)));
-    const preparedVideos = await Promise.all(referenceVideos.map(prepareBackendMediaReference));
+    const preparedImages = await Promise.all(referenceImages.map((image) => prepareBackendImageReference(image, preferArkAssetUrl, signal)));
+    const preparedVideos = await Promise.all(referenceVideos.map((video) => prepareBackendMediaReference(video, signal)));
     const effectiveAudios = mode === "audio" && config.audioMode === "tts" ? [] : referenceAudios;
-    const preparedAudios = await Promise.all(effectiveAudios.map(prepareBackendMediaReference));
-    const preparedMask = mask ? await prepareBackendImageReference(mask, false) : undefined;
+    const preparedAudios = await Promise.all(effectiveAudios.map((audio) => prepareBackendMediaReference(audio, signal)));
+    const preparedMask = mask ? await prepareBackendImageReference(mask, false, signal) : undefined;
     return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask };
 }
 
@@ -371,35 +374,53 @@ function generationMetadata(config: AiConfig, metadata?: Record<string, unknown>
     return { ...metadata, providerOptions: { ...existing, [protocol]: { ...defaults, ...namespace } } };
 }
 
-async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio) {
+async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio, signal?: AbortSignal) {
+    throwIfAborted(signal);
     if (resourceIdFromStorageKey(media.storageKey)) return backendMediaReference(media, { storageKey: media.storageKey });
     const url = media.url || "";
     if (/^https?:\/\//i.test(url)) return backendMediaReference(media, { url });
     let blob: Blob | null = null;
     if (media.storageKey) blob = await getMediaBlob(media.storageKey);
-    if (!blob && (url.startsWith("blob:") || url.startsWith("data:"))) blob = await (await fetch(url)).blob();
+    if (!blob && (url.startsWith("blob:") || url.startsWith("data:"))) blob = await readReferenceBlob(url, signal);
     if (!blob) throw new Error("参考媒体尚未保存，请重新上传后再生成");
     try {
         const kind: "video" | "audio" | "file" = blob.type.startsWith("video/") ? "video" : blob.type.startsWith("audio/") ? "audio" : "file";
-        const resource = await uploadResourceFile(blob, kind, { fileName: media.name, width: "width" in media ? media.width : undefined, height: "height" in media ? media.height : undefined, durationMs: media.durationMs });
+        const resource = await uploadResourceFile(blob, kind, { fileName: media.name, width: "width" in media ? media.width : undefined, height: "height" in media ? media.height : undefined, durationMs: media.durationMs, signal });
         return backendMediaReference(media, { storageKey: resourceStorageKey(resource.id), type: resource.mimeType || media.type || blob.type });
     } catch (error) {
-        throw new Error(error instanceof Error ? `参考媒体上传失败：${error.message}` : "参考媒体上传失败");
+        throw referenceUploadError("参考媒体上传失败", error, signal);
     }
 }
 
-async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl = false) {
+async function readReferenceBlob(url: string, signal?: AbortSignal) {
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error("参考素材读取失败，请重新上传后再生成");
+    return response.blob();
+}
+
+function referenceUploadError(prefix: string, error: unknown, signal?: AbortSignal) {
+    if (error instanceof Error && error.name === "AbortError") return error;
+    throwIfAborted(signal);
+    const message = error instanceof Error ? prefix + "：" + error.message : prefix;
+    return new ResourceUploadError(message, { cause: error, permanent: error instanceof ResourceUploadError && error.permanent });
+}
+
+async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl = false, signal?: AbortSignal) {
+    throwIfAborted(signal);
     if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}`, sourceResourceId: resourceIdFromStorageKey(image.storageKey) || undefined });
     if (resourceIdFromStorageKey(image.storageKey)) return backendImageReference(image, { storageKey: image.storageKey });
     const sourceUrl = image.url || image.dataUrl;
     if (/^https?:\/\//i.test(sourceUrl)) return backendImageReference(image, { url: sourceUrl });
-    const blob = image.storageKey ? await getImageBlob(image.storageKey) : sourceUrl ? await (await fetch(sourceUrl)).blob() : null;
+    const session = captureUserSession();
+    const blob = image.storageKey ? await getImageBlob(image.storageKey) : sourceUrl ? await readReferenceBlob(sourceUrl, signal) : null;
+    assertCurrentUserSession(session);
+    throwIfAborted(signal);
     if (!blob) throw new Error("参考图片尚未保存，请重新上传后再生成");
     try {
-        const resource = await uploadResourceFile(blob, "image", { fileName: image.name });
+        const resource = await uploadImageSingleflight(blob, { fileName: image.name, idempotencyKey: image.storageKey, signal });
         return backendImageReference(image, { storageKey: resourceStorageKey(resource.id), type: resource.mimeType || image.type || blob.type });
     } catch (error) {
-        throw new Error(error instanceof Error ? `参考图片上传失败：${error.message}` : "参考图片上传失败");
+        throw referenceUploadError("参考图片上传失败", error, signal);
     }
 }
 

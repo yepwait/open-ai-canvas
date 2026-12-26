@@ -22,6 +22,7 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 	"gorm.io/gorm"
 	"yingce/backend/internal/assets"
+	"yingce/backend/internal/kernel"
 	"yingce/backend/internal/model"
 )
 
@@ -76,7 +77,7 @@ func (s *Service) uploadResource(userID string, header *multipart.FileHeader, ki
 	} else {
 		s.releaseUserUploadQuota(userID, reservationID, header.Size)
 	}
-	return resource, err
+	return resource, resourceUploadError(err)
 }
 
 // UploadResourceFile 接收已完整落盘的本地文件（分片上传合并后调用）。
@@ -131,7 +132,7 @@ func (s *Service) uploadResourceFileMode(userID, reservationID, fileName string,
 	}
 	if reservationID != "" {
 		resource, _, err := s.storeResource(userID, kind, fileName, mimeType, size, width, height, durationMs, file, uploadKey, false, reservationID)
-		return resource, err
+		return resource, resourceUploadError(err)
 	}
 	var reserve func(string, int64) (string, error)
 	if generated {
@@ -151,7 +152,7 @@ func (s *Service) uploadResourceFileMode(userID, reservationID, fileName string,
 	} else {
 		s.releaseUserUploadQuota(userID, reservationID, size)
 	}
-	return resource, err
+	return resource, resourceUploadError(err)
 }
 
 func detectUploadedMimeType(file io.ReadSeeker) (string, error) {
@@ -234,7 +235,7 @@ func (s *Service) storeFetchedResource(userID string, existing *model.Resource, 
 	} else {
 		s.releaseUserUploadQuota(userID, reservationID, size)
 	}
-	return resource, err
+	return resource, resourceUploadError(err)
 }
 
 func normalizedResourceUploadKey(values []string) *string {
@@ -259,6 +260,7 @@ func (s *Service) resourceForUploadKey(userID string, uploadKey *string) (*model
 
 func resourceUploadInProgress() *AppError {
 	err := NewAppError(http.StatusConflict, "相同素材正在上传，请稍后重试")
+	err.Reason = kernel.ReasonResourceUploadInProgress
 	err.Retryable = true
 	return err
 }
@@ -320,6 +322,45 @@ type resourceObjectWriteError struct {
 
 func (e *resourceObjectWriteError) Error() string { return e.err.Error() }
 func (e *resourceObjectWriteError) Unwrap() error { return e.err }
+
+func resourceUploadError(err error) error {
+	var writeErr *resourceObjectWriteError
+	var existing *AppError
+	if !errors.As(err, &writeErr) || errors.As(err, &existing) {
+		return err
+	}
+	failure := classifyStorageError(writeErr.err)
+	var result *AppError
+	switch {
+	case failure.Code == "Timeout", failure.Code == "RequestTimeout", failure.Code == "RequestTimeoutException",
+		failure.StatusCode == http.StatusRequestTimeout, failure.StatusCode == http.StatusGatewayTimeout:
+		result = NewAppError(http.StatusGatewayTimeout, "参考素材上传超时，请压缩图片体积或稍后重试")
+		result.Reason = kernel.ReasonStorageUploadTimeout
+		result.Retryable = true
+	case failure.Transient:
+		result = NewAppError(http.StatusServiceUnavailable, "参考素材上传服务暂不可用，请稍后重试")
+		result.Reason = kernel.ReasonStorageUploadUnavailable
+		result.Retryable = true
+	case failure.StatusCode == http.StatusUnauthorized, failure.StatusCode == http.StatusForbidden, storageConfigurationCode(failure.Code):
+		result = storageConfigurationError("参考素材上传到对象存储失败，请检查对象存储配置后重试")
+	default:
+		result = NewAppError(http.StatusInternalServerError, "参考素材上传失败，请稍后重试")
+		result.Reason = kernel.ReasonStorageUploadFailed
+		result.Retryable = true
+	}
+	result.Cause = err
+	return result
+}
+
+func storageConfigurationCode(code string) bool {
+	switch strings.ToLower(code) {
+	case "accessdenied", "invalidaccesskeyid", "invalidaccesskey", "invalidsecretkey", "invalidsecurity",
+		"signaturedoesnotmatch", "invalidsignature", "nosuchbucket", "invalidbucketname", "invalidbucketregion",
+		"authorizationheadermalformed", "invalidtoken", "expiredtoken", "userdisable", "nocredentialproviders":
+		return true
+	}
+	return false
+}
 
 func (s *Service) storeResourceWithWriter(userID string, kind string, fileName string, mimeType string, size int64, width int, height int, durationMs int64, body io.Reader, uploadKey *string, forceLocal bool, writeObject func(*model.Resource, string, io.Reader) (string, error), reservationIDs ...string) (*model.Resource, bool, error) {
 	reservationID := ""
@@ -519,6 +560,9 @@ func (s *Service) retryStoredResourceMode(userID string, resource *model.Resourc
 	}
 	if err == nil {
 		etag, err = s.storeResourceObject(resource, "", body)
+		if err != nil {
+			err = resourceUploadError(&resourceObjectWriteError{provider: resource.Provider, err: err})
+		}
 	}
 	resource.UpdatedAt = time.Now()
 	if err != nil {

@@ -120,6 +120,7 @@ func arkPortraitTestService(t *testing.T, mutate ...func(*arkPrivateAssetSetting
 	t.Setenv("CANVAS_ALLOW_PRIVATE_UPSTREAMS", "true")
 	t.Setenv("CANVAS_PUBLIC_BASE_URL", "https://canvas.example.test")
 	s, db, _, _ := creationTestService(t)
+	s.dataDir = channelTestDataDir(t)
 	fake := &fakeArkPortraitControlPlane{assetStatus: "Processing"}
 	server := httptest.NewServer(fake.handler(t))
 	t.Cleanup(server.Close)

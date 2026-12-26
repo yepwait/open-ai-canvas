@@ -530,6 +530,8 @@ handle 放错端点、格式错误或行 ID 不存在时，工具错误回执提
 
 ## 分片上传配额
 
+普通上传与分片会话均支持 `X-Idempotency-Key`。同一账号下，相同标识的素材正在写入时返回 409，客户端可稍后用原标识重试。写入完成后复用已有资源。multipart 请求体超过上限时返回 413。
+
 `POST /resources/uploads` 在接收分片前预留整个文件的日额度和账号容量。文件大小必须严格小于 `resourceUploadMB`；同一账号最多 32 个未到期会话，跨后端实例共同计数。未满足配额的请求不会创建分片目录。分片和完成请求按会话串行执行；会话过期或已完成返回 404，重新创建会话后可整传重试。
 
 普通上传、URL 导入和分片上传共享账号唯一的跨线资格：未超额时，当前一个逻辑文件可以完成一次越过容量线的上传；该预留提交后账号进入超额，后续新增上传在预留阶段直接拒绝，直到清理或扩容回落。恰好填满容量不算越线。普通上传、分片和并发请求在数据库账号锁内原子决定谁取得资格；重试或续传同一幂等文件使用同一逻辑资源，不重复消耗资格。生成的输出文件不属于用户主动上传，始终按严格容量规则拒绝。
@@ -1301,6 +1303,11 @@ Agent 已不再注入、召回或写入下列经验条目，记忆设置页只�
 | 504 | 504 | `timeout` | 超时 |
 | 40301 | 403 | `quota_exceeded` | 账号配额用尽（不自动重试） |
 | 40301 | 403 | `storage_capacity_exceeded` | 账号文件容量不足，上传或媒体生成被拒；前端据此展示“购买空间”入口 |
+| 409 | 409 | `resource_upload_in_progress` | 相同素材正在上传，稍后重试 |
+| 504 | 504 | `storage_upload_timeout` | 资源写入超时，可压缩原图或稍后重试 |
+| 400 | 400 | `storage_configuration_error` | 检查存储凭据、签名、Bucket 和访问权限 |
+| 503 | 503 | `storage_temporarily_unavailable` | 存储服务暂不可用，稍后重试 |
+| 500 | 500 | `storage_upload_failed` | 其他资源写入失败 |
 | 40301 | 403 | `agent_history_capacity_exceeded` | Agent 热历史容量不足（账号额度或平台热池）；清理历史或联系管理员调整 Agent 独立额度，不展示文件扩容入口 |
 | 40302 | 403 | `storage_read_only` | 账号超出文件容量且 7 天宽限期已结束，内容写入被拒；`details` 含 `usedBytes`、`totalBytes`、`readOnlyAt` |
 | 40401 | 404 | `account_not_registered` | 一体表单密码登录时账号不存在且允许注册；`details.accountKind` 为 `username` / `email` |

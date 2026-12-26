@@ -135,7 +135,7 @@ func newStorageAccessBatchTestService(t *testing.T) (*Service, *gorm.DB) {
 	if err := db.AutoMigrate(&model.Resource{}, &model.OfficialAsset{}, &model.StorageLocation{}, &model.SystemSetting{}, &model.UserOSSSetting{}); err != nil {
 		t.Fatal(err)
 	}
-	return &Service{repo: repository.New(db), dataDir: t.TempDir()}, db
+	return &Service{repo: repository.New(db), dataDir: channelTestDataDir(t)}, db
 }
 
 func encodeStorageSettingsForAccessTest(t *testing.T, service *Service, setting ossSettingValue) string {

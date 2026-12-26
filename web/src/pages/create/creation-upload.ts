@@ -1,12 +1,12 @@
 import { audioUploadTitleFromFileName } from "@/lib/audio-upload-title";
 import { creationAttachmentFromAudio, creationAttachmentFromDocument, creationAttachmentFromImage, creationAttachmentFromVideo, creationAudioAsset, creationImageAsset, creationVideoAsset } from "./creation-assets";
 import { uploadMediaFile } from "@/services/file-storage";
-import { uploadImage } from "@/services/image-storage";
+import { uploadReferenceImage } from "@/services/image-storage";
 
 export async function uploadCreationAsset(file: File) {
     const metadata = { source: "create-upload", fileName: file.name };
     if (file.type.startsWith("image/")) {
-        const uploaded = await uploadImage(file);
+        const uploaded = await uploadReferenceImage(file);
         return {
             asset: creationImageAsset({ title: file.name, uploaded, metadata }),
             attachment: creationAttachmentFromImage(file, uploaded),

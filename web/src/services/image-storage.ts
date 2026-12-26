@@ -3,7 +3,9 @@ import localforage from "localforage";
 import { nanoid } from "nanoid";
 import { readFileAsDataUrl, readImageMeta } from "@/lib/image-utils";
 import { getActiveUserScope } from "@/lib/user-scope";
-import { getResourceAccess, importResourceFromUrl, isResourceUrl, resolveResourceAccessURL, resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
+import { compressReferenceImage } from "@/lib/reference-image-compression";
+import { getResourceAccess, importResourceFromUrl, isResourceUrl, resolveResourceAccessURL, resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, ResourceUploadError } from "@/services/api/resources";
+import { uploadImageSingleflight } from "@/services/image-upload-singleflight";
 import { getCachedResourceBlob, primeResourceBlobCache } from "@/services/resource-blob-cache";
 import { assertLocalMediaSession, localMediaSession, peekLocalMediaObjectUrl, releaseLocalMediaObjectUrls, storeLocalMediaObjectUrl } from "@/services/local-media-object-urls";
 
@@ -26,14 +28,23 @@ export type UploadedImage = {
 
 const store = localforage.createInstance({ name: "yingce", storeName: "image_files" });
 
-export async function uploadImage(input: string | Blob, onProgress?: (uploadedBytes: number, totalBytes: number) => void, knownSize?: { width: number; height: number }): Promise<UploadedImage> {
+type UploadProgress = (uploadedBytes: number, totalBytes: number) => void;
+
+export async function uploadReferenceImage(input: Blob, onProgress?: UploadProgress, signal?: AbortSignal) {
+    const session = localMediaSession();
+    const blob = await compressReferenceImage(input, signal);
+    assertLocalMediaSession(session);
+    return uploadImage(blob, onProgress, undefined, signal);
+}
+
+export async function uploadImage(input: string | Blob, onProgress?: UploadProgress, knownSize?: { width: number; height: number }, signal?: AbortSignal): Promise<UploadedImage> {
     // 同一个逻辑上传在直传失败后会退回 IndexedDB，并由云端数据同步再次提交。
     // 提前生成本地 key，确保两条路径向后端发送相同的幂等标识。
     const session = localMediaSession();
     const storageKey = `image:${session.scope}:${nanoid()}`;
     if (typeof input === "string" && shouldImportRemoteImage(input)) {
         try {
-            const resource = await importResourceFromUrl(input, "image", { idempotencyKey: storageKey });
+            const resource = await importResourceFromUrl(input, "image", { idempotencyKey: storageKey, signal });
             assertLocalMediaSession(session);
             return {
                 url: resource.publicUrl || resourceFileUrl(resource.id),
@@ -43,22 +54,23 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
                 bytes: resource.size || 0,
                 mimeType: resource.mimeType || "image/png",
             };
-        } catch {
+        } catch (error) {
+            if (error instanceof Error && error.name === "AbortError") throw error;
             // Keep the browser-side path as a fallback for CORS-enabled HTTPS images.
         }
     }
-    const blob = typeof input === "string" ? await fetchImageBlob(input) : await normalizeImageBlob(input);
+    const blob = typeof input === "string" ? await fetchImageBlob(input, { signal }) : await normalizeImageBlob(input);
     assertLocalMediaSession(session);
     const previewUrl = URL.createObjectURL(blob);
     let retained = false;
     try {
         // 调用方已解码过真实尺寸时直接复用，避免同一张大图在上传前再完整解码一次。
-        const meta = knownSize?.width && knownSize.height ? { ...knownSize, mimeType: blob.type || "image/png" } : await readImageMeta(previewUrl);
+        const meta = knownSize?.width && knownSize.height ? { ...knownSize, mimeType: blob.type || "image/png" } : await readImageMeta(previewUrl, signal);
+        assertLocalMediaSession(session);
         let remoteUploadError = "";
         try {
-            const resource = await uploadResourceFile(blob, "image", { width: meta.width, height: meta.height, fileName: input instanceof File ? input.name : undefined, idempotencyKey: storageKey }, onProgress);
+            const resource = await uploadImageSingleflight(blob, { width: meta.width, height: meta.height, fileName: input instanceof File ? input.name : undefined, idempotencyKey: storageKey, signal }, onProgress);
             assertLocalMediaSession(session);
-            await primeResourceBlobCache(resourceStorageKey(resource.id), blob).catch(() => "");
             return {
                 url: resource.publicUrl || resourceFileUrl(resource.id),
                 storageKey: resourceStorageKey(resource.id),
@@ -69,8 +81,8 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
             };
         } catch (error) {
             // 鉴权失效、越权、体积超限这类失败重传也是同样结果，不能退化成"稍后自动同步"。
-            if (error instanceof ResourceUploadError && error.permanent) throw error;
-            remoteUploadError = error instanceof Error ? error.message : "图片直传失败";
+            if (!(error instanceof ResourceUploadError) || error.permanent) throw error;
+            remoteUploadError = error.message;
         }
         // 瞬时失败退回本机：文件仍可用，且云端数据同步会用同一幂等键重传。
         assertLocalMediaSession(session);

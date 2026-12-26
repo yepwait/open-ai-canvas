@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"gorm.io/gorm"
+	"yingce/backend/internal/kernel"
 	"yingce/backend/internal/model"
 )
 
@@ -124,7 +125,7 @@ func (s *Service) ossSettingForResource(userID string, resource *model.Resource)
 		setting.CDNBaseURL = ""
 	}
 	if setting.AccessKeyID == "" || setting.AccessKeySecret == "" {
-		return ossSettingValue{}, errors.New("对象存储访问密钥不可用")
+		return ossSettingValue{}, storageConfigurationError("对象存储访问密钥不可用")
 	}
 	return setting, nil
 }
@@ -164,12 +165,18 @@ func ossSettingForProvider(setting ossSettingValue, provider string) (ossSetting
 	}
 	credentials, ok := setting.ArchivedCredentials[provider]
 	if !ok || credentials.AccessKeyID == "" || credentials.AccessKeySecret == "" {
-		return ossSettingValue{}, errors.New("历史对象存储访问密钥不可用")
+		return ossSettingValue{}, storageConfigurationError("历史对象存储访问密钥不可用")
 	}
 	setting.Provider = provider
 	setting.AccessKeyID = credentials.AccessKeyID
 	setting.AccessKeySecret = credentials.AccessKeySecret
 	return setting, nil
+}
+
+func storageConfigurationError(message string) *AppError {
+	err := BadAuthRequest(message)
+	err.Reason = kernel.ReasonStorageConfigurationError
+	return err
 }
 
 func validateActiveOSSSetting(setting ossSettingValue, disabledMessage string, incompleteMessage string) (ossSettingValue, error) {
@@ -178,10 +185,10 @@ func validateActiveOSSSetting(setting ossSettingValue, disabledMessage string, i
 		return ossSettingValue{}, BadAuthRequest(disabledMessage)
 	}
 	if !supportedOSSProvider(setting.Provider) {
-		return ossSettingValue{}, BadAuthRequest(unsupportedOSSProviderMessage)
+		return ossSettingValue{}, storageConfigurationError(unsupportedOSSProviderMessage)
 	}
 	if setting.Bucket == "" || setting.Endpoint == "" || setting.AccessKeyID == "" || setting.AccessKeySecret == "" {
-		return ossSettingValue{}, BadAuthRequest(incompleteMessage)
+		return ossSettingValue{}, storageConfigurationError(incompleteMessage)
 	}
 	return setting, nil
 }

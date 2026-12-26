@@ -10,11 +10,22 @@ import (
 	"yingce/backend/internal/model"
 )
 
-func TestResourceObjectsMigrationQueriesEachStorageLocationOnce(t *testing.T) {
+func resourceObjectsTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "objects.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return db
+}
+
+func TestResourceObjectsMigrationQueriesEachStorageLocationOnce(t *testing.T) {
+	db := resourceObjectsTestDB(t)
 	if err := db.AutoMigrate(&model.Resource{}, &model.StorageLocation{}); err != nil {
 		t.Fatal(err)
 	}
@@ -55,10 +66,7 @@ func TestResourceObjectsMigrationQueriesEachStorageLocationOnce(t *testing.T) {
 }
 
 func TestResourceObjectsMigrationMapsPlatformWithoutMovingFiles(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "objects.db")), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := resourceObjectsTestDB(t)
 	if err := db.AutoMigrate(&model.Resource{}, &model.StorageLocation{}, &model.ResourceOffloadJob{}); err != nil {
 		t.Fatal(err)
 	}

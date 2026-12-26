@@ -69,6 +69,15 @@ export function generationFailureMetadata(error: unknown, prompt: string): Gener
 
 export function generationErrorMessage(error: unknown) {
     const original = rawGenerationError(error);
+    const chain = errorChain(error);
+    if (chain.some((item) => item.name === "AbortError")) return "已取消";
+    const reason = chain
+        .map((item) => item.reason)
+        .find((value) => typeof value === "string" && value.trim())
+        ?.trim()
+        .toLowerCase();
+    const upload = uploadFailureMessage(chain, reason, original);
+    if (upload) return upload;
     const upstreamIndex = original.indexOf("；上游：");
     if (upstreamIndex >= 0) {
         const prefix = original.slice(0, upstreamIndex).trim();
@@ -79,7 +88,6 @@ export function generationErrorMessage(error: unknown) {
     const raw = sanitizeUserVisibleError(original);
     if (isContentModerationError(raw)) return contentModerationMessage(raw);
 
-    const reason = structuredErrorReason(error);
     if (reason === "model_capability_not_supported") return MODEL_CAPABILITY_ERROR_MESSAGE;
     if (reason === "invalid_argument" && isModelCapabilityFailure(raw)) return MODEL_CAPABILITY_ERROR_MESSAGE;
     if (reason === "invalid_argument" && isModelParameterFailure(raw)) return MODEL_PARAMETER_ERROR_MESSAGE;
@@ -88,7 +96,7 @@ export function generationErrorMessage(error: unknown) {
     const providerMessage = extractStructuredProviderMessage(raw) || extractWrappedProviderMessage(raw);
     const displayMessage = providerMessage || raw;
     if (isContentModerationError(displayMessage)) return contentModerationMessage(displayMessage);
-    const resourceStorageMessage = resourceStorageFailureMessage(raw) || resourceStorageFailureMessage(displayMessage);
+    const resourceStorageMessage = resourceStorageFailureMessage(displayMessage);
     if (resourceStorageMessage) return resourceStorageMessage;
     if (isNetworkFailure(displayMessage)) return NETWORK_ERROR_MESSAGE;
     if (!providerMessage && !keepsProviderDetail(displayMessage)) {
@@ -167,12 +175,40 @@ function rawGenerationError(error: unknown) {
     return providerPayloadMessage(error);
 }
 
-function structuredErrorReason(error: unknown): string | undefined {
-    if (!error || typeof error !== "object") return undefined;
-    const record = error as Record<string, unknown>;
-    if (typeof record.reason === "string" && record.reason.trim()) return record.reason.trim().toLowerCase();
-    if (record.cause && record.cause !== error) return structuredErrorReason(record.cause);
-    return undefined;
+type FailureFields = { name?: string; reason?: string; code?: string | number; status?: number; message?: string; cause?: unknown };
+
+function errorChain(error: unknown) {
+    const chain: FailureFields[] = [];
+    while (error && typeof error === "object" && !chain.includes(error)) {
+        const item = error as FailureFields;
+        chain.push(item);
+        error = item.cause;
+    }
+    return chain;
+}
+
+function uploadFailureMessage(chain: FailureFields[], reason: string | undefined, original: string) {
+    const upload = chain.some((item) => item.name === "ResourceUploadError" || item.name === "MaxBytesError" || item.status === 413 || item.code === 413) || /参考(?:图片|媒体|素材)上传|OSS 上传失败|MaxBytesError/i.test(original);
+    if (!upload && !reason?.startsWith("storage_upload_") && reason !== "resource_upload_in_progress" && reason !== "storage_configuration_error") return "";
+    const hasStatus = (status: number) => chain.some((item) => item.status === status || item.code === status);
+    if (reason === "storage_upload_timeout" || reason === "timeout" || hasStatus(504) || hasStatus(408) || chain.some(({ code }) => code === "ECONNABORTED" || code === "ETIMEDOUT")) {
+        return "参考素材上传超时，请压缩图片体积或稍后重试。";
+    }
+    if (reason === "resource_upload_in_progress") return "素材正在上传，请稍后重试。";
+    if (reason === "quota_exceeded" || reason === "storage_capacity_exceeded") {
+        const detail = chain.findLast((item) => item.reason === reason && typeof item.message === "string" && item.message.trim())?.message || original;
+        if (detail) return sanitizeUserVisibleError(detail);
+        return reason === "quota_exceeded" ? "已超出上传配额，请稍后重试。" : REASON_MESSAGES.storage_capacity_exceeded;
+    }
+    if (reason === "storage_read_only") return REASON_MESSAGES.storage_read_only;
+    if (hasStatus(413) || /MaxBytesError/i.test(original) || chain.some((item) => item.name === "MaxBytesError" || /MaxBytes|body too large/i.test(item.message || ""))) return "参考素材文件过大，请压缩后重试。";
+    if (hasStatus(429) || reason === "rate_limited") return "参考素材上传过于频繁，请稍后重试。";
+    if (reason === "storage_temporarily_unavailable") return "参考素材上传服务暂不可用，请稍后重试。";
+    if (reason === "storage_upload_failed") return "参考素材上传失败，请稍后重试。";
+    if (reason === "storage_configuration_error") return STORAGE_CONFIGURATION_MESSAGE;
+    if (reason === "unauthorized" || reason === "forbidden") return REASON_MESSAGES[reason];
+    if (chain.some(({ code }) => typeof code === "string" && /^(AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|NoSuchBucket|InvalidBucketName)$/i.test(code))) return STORAGE_CONFIGURATION_MESSAGE;
+    return resourceStorageFailureMessage(original) || "参考素材上传失败，请稍后重试。";
 }
 
 function isModelCapabilityFailure(value: string) {
@@ -248,11 +284,13 @@ function containsInfrastructureDetails(value: string) {
     return /(?:接口请求失败|Request failed with status code|https?:\/\/|\b(?:GET|POST|PUT|PATCH|DELETE)\s+["']?|Bad Gateway|Service Unavailable|Gateway Timeout|upstream_error)/i.test(value);
 }
 
+const STORAGE_CONFIGURATION_MESSAGE = "参考素材上传到对象存储失败，请检查对象存储配置后重试。";
+
 function resourceStorageFailureMessage(value: string) {
     if (!value) return "";
     if (/\bUserDisable\b/i.test(value)) return "对象存储账号已停用，请检查或更换对象存储配置。";
-    if (/(?:参考(?:图片|媒体)上传失败|OSS 上传失败|对象存储|腾讯云 COS|七牛云|火山引擎 TOS)/i.test(value)) {
-        return "参考素材上传到对象存储失败，请检查对象存储配置后重试。";
+    if (/NoSuchBucket|InvalidBucketName|InvalidAccessKeyId|SignatureDoesNotMatch|Bucket (?:denied|not found)|(?:OSS|对象存储).*(?:AccessDenied|配置不完整|访问密钥不可用|检查对象存储配置)/i.test(value)) {
+        return STORAGE_CONFIGURATION_MESSAGE;
     }
     return "";
 }

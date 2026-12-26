@@ -1,6 +1,46 @@
 import { describe, expect, test } from "bun:test";
 import { CONTENT_MODERATION_MESSAGE, generationErrorMessage, generationFailureMetadata } from "../src/lib/generation-error";
 import { STORAGE_LIMIT_REASONS } from "../src/lib/workspace-storage";
+import { ResourceUploadError } from "../src/services/api/resources";
+
+describe("参考素材上传错误", () => {
+    test("取消优先于超时，上传超时和模型超时独立", () => {
+        const canceled = new DOMException("timeout", "AbortError");
+        for (const code of ["ECONNABORTED", "ETIMEDOUT"]) {
+            expect(generationErrorMessage(new ResourceUploadError("upload", { permanent: false, code, cause: canceled }))).toBe("已取消");
+            const cause = new Error("transport", { cause: { code } });
+            expect(generationErrorMessage(new ResourceUploadError("upload", { permanent: false, cause }))).toContain("请压缩图片体积");
+        }
+        expect(generationErrorMessage({ reason: "storage_upload_timeout" })).toContain("参考素材上传超时");
+        expect(generationErrorMessage({ reason: "timeout" })).toContain("模型服务响应超时");
+    });
+
+    test("配额和容量保留上传限制详情", () => {
+        for (const reason of ["quota_exceeded", "storage_capacity_exceeded"]) {
+            const message = "每个账号 UTC 自然日上传总量必须小于 1GB";
+            expect(generationErrorMessage(new ResourceUploadError(message, { reason, permanent: true, status: 403 }))).toBe(message);
+        }
+        expect(generationErrorMessage({ reason: "quota_exceeded" })).toContain("积分");
+    });
+
+    test.each([
+        [409, "resource_upload_in_progress", "正在上传"],
+        [413, "invalid_argument", "文件过大"],
+        [429, "rate_limited", "上传过于频繁"],
+        [400, "storage_configuration_error", "对象存储配置"],
+        [503, "storage_temporarily_unavailable", "暂不可用"],
+        [500, "storage_upload_failed", "参考素材上传失败"],
+    ])("上传状态 %i / %s", (status, reason, hint) => {
+        const error = new ResourceUploadError("参考图片上传失败", { status, reason, permanent: false });
+        expect(generationErrorMessage(error)).toContain(hint);
+    });
+
+    test("仅已知配置错误提示检查存储", () => {
+        expect(generationErrorMessage("参考图片上传失败：NoSuchBucket")).toContain("对象存储配置");
+        expect(generationErrorMessage("参考图片上传失败：Network Error")).not.toContain("对象存储配置");
+        expect(generationErrorMessage(new ResourceUploadError("MaxBytesError", { permanent: true }))).toContain("压缩");
+    });
+});
 
 test("Agent history quota explains recovery without offering file storage", () => {
     const reason = "agent_history_capacity_exceeded";

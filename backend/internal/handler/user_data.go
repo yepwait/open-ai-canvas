@@ -246,7 +246,7 @@ func registerWorkspaceResourceFiles(r *gin.RouterGroup, svc *service.Service) {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				// 超 MaxBytesReader 上限时 FormFile 返回英文 http 错误，转成与 service 配额校验一致的中文文案。
-				fail(c, http.StatusBadRequest, fmt.Errorf("单个上传文件必须小于 %dMB", policy.Resource.ResourceUploadMB))
+				fail(c, http.StatusRequestEntityTooLarge, fmt.Errorf("单个上传文件必须小于 %dMB", policy.Resource.ResourceUploadMB))
 				return
 			}
 			fail(c, http.StatusBadRequest, err)
