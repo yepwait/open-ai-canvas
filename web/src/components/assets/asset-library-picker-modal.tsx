@@ -14,6 +14,7 @@ import { CachedResourceImage } from "@/components/cached-resource-image";
 import { PaginationBar } from "@/components/layout/workspace-page";
 import { cn } from "@/lib/utils";
 import { assetCategoryLabel } from "@/lib/asset-category";
+import { uploadLibraryOriginals } from "@/lib/reference-image-compression";
 import { translate } from "@/i18n";
 import type { ExternalAssetPickerReference } from "@/lib/plugins/plugin-types";
 import { flushAssetStorePersistence, useAssetStore, type Asset } from "@/stores/use-asset-store";
@@ -586,7 +587,7 @@ export function AssetLibraryPickerModal({
                 const ids = uploaded.map((item) => item.id);
                 if (ids.length) setSelected((current) => new Set(multiple ? [...current, ...ids] : ids.slice(-1)));
             } else {
-                const ids = await upload!.onUpload(files);
+                const ids = await uploadLibraryOriginals(files, upload!.onUpload);
                 if (ids.length) setSelected((current) => new Set(multiple ? [...current, ...ids] : ids.slice(-1)));
                 // 上传可能已写入服务端，但分页查询仍缓存着上传前的空结果。
                 if (ids.length && remoteEnabled) await remoteQuery.refetch();

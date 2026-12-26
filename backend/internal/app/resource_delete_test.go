@@ -562,7 +562,7 @@ func newResourceDeletionTestService(t *testing.T) (*Service, *gorm.DB, string) {
 	if err := database.MigrateSchema(db); err != nil {
 		t.Fatal(err)
 	}
-	dataDir := t.TempDir()
+	dataDir := channelTestDataDir(t)
 	svc := New(repository.New(db), dataDir)
 	startDeletionTestWorkers(t, svc)
 	return svc, db, dataDir

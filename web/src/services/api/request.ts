@@ -36,7 +36,7 @@ export class ApiError extends Error {
         this.code = options.code;
         this.reason = options.reason;
         this.details = options.details;
-        this.retryable = options.retryable ?? isRetryableStatus(options.status ?? options.code);
+        this.retryable = options.retryable ?? (options.reason === "resource_upload_in_progress" || isRetryableStatus(options.status) || isRetryableStatus(options.code));
         this.retryAfterMs = options.retryAfterMs;
         this.cause = options.cause;
     }
@@ -61,7 +61,6 @@ export async function request<T>(promise: Promise<{ data: BackendEnvelope<T>; st
                 code: response.data.code,
                 reason: response.data.reason,
                 details: response.data.details,
-                retryable: isRetryableStatus(response.status) || isRetryableStatus(response.data.code),
                 retryAfterMs: retryAfterMilliseconds(response.headers),
             });
         }
@@ -89,7 +88,7 @@ function unwrapTransportError(error: unknown): never {
             details: error.response?.data?.details,
             // 没有 response 的 AxiosError 代表请求没有拿到 HTTP 响应（断网、连接重置、DNS、超时等）。
             // 这类错误不能靠 status 判断，但对保存来说通常是暂时性的，应交给上层有限退避重试。
-            retryable: status === undefined || isRetryableStatus(status) || isRetryableStatus(code),
+            retryable: status === undefined ? true : undefined,
             retryAfterMs: retryAfterMilliseconds(error.response?.headers),
             cause: error,
         });

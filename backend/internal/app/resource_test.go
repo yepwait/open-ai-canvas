@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,11 +16,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
 
 	"yingce/backend/internal/assets"
+	"yingce/backend/internal/kernel"
 	"yingce/backend/internal/model"
 	"yingce/backend/internal/outbound/outboundtest"
 	"yingce/backend/internal/repository"
@@ -450,7 +453,7 @@ func TestResourceAccessChecksOwnershipAndSignsOSSResource(t *testing.T) {
 
 func TestResourceAccessBatchReadsOwnedResourcesOnce(t *testing.T) {
 	svc, db := newTimelineTaskTestService(t)
-	svc.dataDir = t.TempDir()
+	svc.dataDir = channelTestDataDir(t)
 	var requests []ResourceAccessRequest
 	for index := range 18 {
 		resource := &model.Resource{ID: fmt.Sprintf("frame-%d", index), UserID: "owner", Kind: "image", MimeType: "image/png", Status: model.ResourceStatusReady, Provider: "local"}
@@ -1015,7 +1018,7 @@ func newResourceTestService(t *testing.T) *Service {
 	if err := db.AutoMigrate(&model.SystemSetting{}, &model.UserOSSSetting{}, &model.StorageLocation{}, &model.UserDailyUploadUsage{}, &model.Resource{}, &model.ResourceOffloadJob{}, &model.UploadReservation{}, &model.UploadStorageLock{}, &model.UserStorageGrant{}, &model.UserStorageState{}); err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{repo: repository.New(db), dataDir: t.TempDir()}
+	service := &Service{repo: repository.New(db), dataDir: channelTestDataDir(t)}
 	platform, err := json.Marshal(ossSettingValue{AllowUserS3: true})
 	if err != nil {
 		t.Fatal(err)
@@ -1066,6 +1069,82 @@ func TestPersonalOSSSettingIsBlockedWhenPlatformDisablesIt(t *testing.T) {
 	}
 	if useOSS {
 		t.Fatal("activeResourceOSSSetting() still selected personal OSS")
+	}
+}
+
+func TestResourceUploadWriteErrors(t *testing.T) {
+	for _, test := range []struct {
+		cause  error
+		status int
+		reason ErrorReason
+	}{
+		{context.DeadlineExceeded, 504, kernel.ReasonStorageUploadTimeout},
+		{&storage.HTTPStatusError{Code: "RequestTimeout", StatusCode: 400}, 504, kernel.ReasonStorageUploadTimeout},
+		{&storage.HTTPStatusError{Code: "SignatureDoesNotMatch", StatusCode: 403}, 400, kernel.ReasonStorageConfigurationError},
+		{&storage.HTTPStatusError{Code: "NoSuchBucket", StatusCode: 404}, 400, kernel.ReasonStorageConfigurationError},
+		{&storage.HTTPStatusError{StatusCode: 429}, 503, kernel.ReasonStorageUploadUnavailable},
+		{&storage.HTTPStatusError{StatusCode: 503}, 503, kernel.ReasonStorageUploadUnavailable},
+		{errors.New("connection reset by peer"), 503, kernel.ReasonStorageUploadUnavailable},
+		{errors.New("private write detail"), 500, kernel.ReasonStorageUploadFailed},
+	} {
+		err := resourceUploadError(&resourceObjectWriteError{provider: aliyunOSSProvider, err: test.cause})
+		var appErr *AppError
+		if !errors.As(err, &appErr) || !errors.Is(err, test.cause) || appErr.Status != test.status || appErr.Code != test.status || appErr.Reason != test.reason {
+			t.Fatalf("%v classified as %#v", test.cause, err)
+		}
+		if test.status == 504 && appErr.Message != "参考素材上传超时，请压缩图片体积或稍后重试" {
+			t.Fatalf("unexpected timeout message: %s", appErr.Message)
+		}
+	}
+	for _, cause := range []*AppError{QuotaExceeded("quota"), StorageCapacityExceeded("capacity"), NewAppError(413, "size"), RateLimited("rate")} {
+		var got *AppError
+		if !errors.As(resourceUploadError(&resourceObjectWriteError{err: cause}), &got) || got != cause {
+			t.Fatalf("lost structured error: %v", cause)
+		}
+	}
+	_, err := validateActiveOSSSetting(ossSettingValue{Enabled: true, Provider: aliyunOSSProvider}, "disabled", "incomplete")
+	var appErr *AppError
+	if !errors.As(err, &appErr) || appErr.Reason != kernel.ReasonStorageConfigurationError {
+		t.Fatalf("incomplete setting: %v", err)
+	}
+}
+
+func TestResourceUploadPendingAndReadyShareOnePut(t *testing.T) {
+	t.Setenv("CANVAS_ALLOWED_PRIVATE_UPSTREAM_HOSTS", "127.0.0.1")
+	service := newResourceTestService(t)
+	var puts atomic.Int32
+	picture := mediaTestPNG(t)
+	header := contentUploadHeader(t, picture)
+	upload := func() (*model.Resource, error) {
+		return service.UploadResource("user-1", header, "image", 0, 0, 0, "same-upload")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPut || puts.Add(1) != 1 {
+			response.WriteHeader(500)
+			return
+		}
+		_, err := service.UploadResourceFile("user-1", "ref.png", int64(len(picture)), "image", 0, 0, 0, bytes.NewReader(picture), "same-upload")
+		var pending *AppError
+		if !errors.As(err, &pending) || pending.Status != 409 || pending.Code != 409 || !pending.Retryable || pending.Reason != kernel.ReasonResourceUploadInProgress {
+			t.Errorf("pending upload = %#v", err)
+		}
+		response.WriteHeader(200)
+	}))
+	defer server.Close()
+	settings, err := json.Marshal(ossSettingValue{Enabled: true, Provider: aliyunOSSProvider, Endpoint: server.URL, Bucket: "sample", AccessKeyID: "test", AccessKeySecret: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.repo.SaveSystemSetting(&model.SystemSetting{Key: ossSettingKey, ValueJSON: string(settings)}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := upload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := upload()
+	if err != nil || second.ID != first.ID || puts.Load() != 1 {
+		t.Fatalf("repeated upload: err=%v, PUTs=%d", err, puts.Load())
 	}
 }
 
@@ -1133,16 +1212,25 @@ func TestRetryStoredResourceKeepsOriginalObjectKey(t *testing.T) {
 func TestRetryStoredResourceReleasesDailyQuotaAfterFailure(t *testing.T) {
 	svc := newResourceTestService(t)
 	uploadKey := normalizedResourceUploadKey([]string{"image:user-1:failed-retry"})
+	const size = resourceImageProbeBytes + 1
 	failed := &model.Resource{
 		ID: "resource-failed-retry", UserID: "user-1", Kind: "image", Status: model.ResourceStatusFailed,
-		Provider: "local", ObjectKey: "users/user-1/image/failed.png", MimeType: "image/png", Size: 7,
+		Provider: "local", ObjectKey: "users/user-1/image/failed.png", MimeType: "image/png", Size: size,
 		UploadKey: uploadKey, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	if err := svc.repo.CreateResource(failed); err != nil {
 		t.Fatal(err)
 	}
-	_, err := svc.retryStoredResource("user-1", failed, "image", "image/png", 7, iotest.ErrReader(errors.New("write failed")))
-	if err == nil || !strings.Contains(err.Error(), "write failed") {
+	readFailure := errors.New("probe failed")
+	_, err := svc.retryStoredResource("user-1", failed, "image", "image/png", size, iotest.ErrReader(readFailure))
+	var appErr *AppError
+	if !errors.Is(err, readFailure) || errors.As(err, &appErr) {
+		t.Fatalf("image probe error = %v", err)
+	}
+	writeFailure := errors.New("write failed")
+	body := io.MultiReader(bytes.NewReader(make([]byte, resourceImageProbeBytes)), iotest.ErrReader(writeFailure))
+	_, err = svc.retryStoredResource("user-1", failed, "image", "image/png", size, body)
+	if !errors.Is(err, writeFailure) || !errors.As(err, &appErr) || appErr.Reason != kernel.ReasonStorageUploadFailed {
 		t.Fatalf("retryStoredResource() error = %v", err)
 	}
 	day := time.Now().UTC().Format("2006-01-02")

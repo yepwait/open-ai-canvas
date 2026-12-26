@@ -29,7 +29,7 @@ func canvasTransferTestService(t *testing.T, loggers ...logger.Interface) (*Serv
 	if err := database.MigrateSchema(db); err != nil {
 		t.Fatal(err)
 	}
-	svc := New(repository.New(db), t.TempDir())
+	svc := New(repository.New(db), channelTestDataDir(t))
 	data := testPNG(t, 8, 8)
 	resource := model.Resource{ID: "transfer-file", UserID: "alice", Status: model.ResourceStatusReady, Provider: "local", ObjectKey: "users/alice/test.png", Kind: "image", MimeType: "image/png", Size: int64(len(data)), Width: 8, Height: 8}
 	if err := svc.repo.CreateResource(&resource); err != nil {

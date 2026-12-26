@@ -206,6 +206,7 @@ func TestMCPToolPolicyRequiresApprovalWithoutCanvas(t *testing.T) {
 func TestMCPConnectionOwnerPlatformAuthorityAndSecretStorage(t *testing.T) {
 	remote := newAgentMCPTestServer(t)
 	s, _, _, _ := creationTestService(t)
+	s.dataDir = channelTestDataDir(t)
 	user := &model.User{ID: "user", Role: model.UserRoleUser}
 	other := &model.User{ID: "other", Role: model.UserRoleUser}
 	admin := &model.User{ID: "admin", Role: model.UserRoleAdmin}

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import axios from "axios";
 
-import { apiClient } from "@/services/api/request";
+import { ApiError, apiClient } from "@/services/api/request";
 import { ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
 
 type AdapterResult = { status: number; body: unknown };
@@ -39,6 +39,25 @@ async function uploadFailure(result: AdapterResult | Error) {
 }
 
 describe("资源直传失败分类", () => {
+    test("仅正在上传的冲突可重试，并保留状态、业务码和原始异常", async () => {
+        for (const status of [200, 409]) {
+            const reason = "resource_upload_in_progress";
+            const failure = await uploadFailure({ status, body: { code: 409, reason, msg: "pending" } });
+            expect(failure).toMatchObject({ status, code: 409, reason, permanent: false });
+            expect((failure as Error).cause).toBeInstanceOf(ApiError);
+        }
+        expect(await uploadFailure({ status: 409, body: { code: 40901, reason: "conflict" } })).toMatchObject({ code: 40901, permanent: true });
+    });
+
+    test("上传超时保留传输异常，取消不包装", async () => {
+        const timeout = new axios.AxiosError("timeout", "ECONNABORTED");
+        const error = (await uploadFailure(timeout)) as ResourceUploadError;
+        expect(error.permanent).toBe(false);
+        expect(error.code).toBe("ECONNABORTED");
+        expect((error.cause as ApiError).cause).toBe(timeout);
+        expect(await uploadFailure(new axios.CanceledError())).toMatchObject({ name: "AbortError" });
+    });
+
     test("鉴权、越权与体积超限属于重试不会自愈的永久失败", async () => {
         for (const status of [400, 401, 403, 404, 413, 415]) {
             const error = await uploadFailure({ status, body: { code: status, data: null, msg: "" } });
