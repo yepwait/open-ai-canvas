@@ -1,40 +1,45 @@
-import { App, Button, Form, Input, Modal, Popconfirm, Select, Table, Tag } from "antd";
-import type { ColumnsType } from "antd/es/table";
-import { BellRing, CircleAlert, Info, Plus, Search, ShieldAlert, Wrench } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-
-import { ListToolbar, TableSurface } from "@/components/layout/workspace-page";
+import { resourceFileUrl } from "@/services/api/resources";
+import { type ColumnsType } from "antd/es/table";
+import { AnnouncementContent } from "@/components/ui/announcement-content";
+import { RefreshCw, PencilLine, Search, Plus } from "lucide-react";
+import { Select } from "@/components/ui/base/select";
+import { AnnouncementEditor } from "./admin-announcement-editor";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { App, Form, Button, Input } from "antd";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
-    closeAdminAnnouncement,
-    createAdminAnnouncement,
     listAdminAnnouncements,
     type AnnouncementLevel,
     type AnnouncementStatus,
     type SystemAnnouncement,
+    discardAdminAnnouncementImage,
+    uploadAdminAnnouncementImage,
+    announcementImageUrl,
+    updateAdminAnnouncement,
+    createAdminAnnouncement,
+    closeAdminAnnouncement,
 } from "@/services/api/announcements";
+import { readAnnouncementPendingReview, type AnnouncementPendingReview, writeAnnouncementPendingReview, clearAnnouncementPendingReview } from "./admin-announcement-safety";
+import { AdminStatusBadge, AdminRowActions, AdminDataTable, AdminTableEmpty, PaginationBar } from "./admin-ui";
+import { AdminFieldTag, AdminRecordCell, AdminRecordTime } from "../ui/record";
+import { assertAnnouncementListResult, inspectPendingReview, DEFAULT_ANNOUNCEMENT, levelOptions, isKnownAnnouncementStatus, assertAnnouncementMutationResult, isMutationResultUncertain, formatPendingReviewOperation } from "./admin-announcement-results";
+import { type AnnouncementFormValues, type PendingAnnouncement, formatDateTime, levelMeta } from "./admin-announcement-results";
 
-type AnnouncementFormValues = {
-    title: string;
-    content: string;
-    level: AnnouncementLevel;
-};
+export { type AnnouncementFormValues, DEFAULT_ANNOUNCEMENT, type PendingAnnouncement, formatDateTime, levelMeta, levelOptions } from "./admin-announcement-results";
 
-const levelOptions: Array<{ value: AnnouncementLevel; label: string }> = [
-    { value: "info", label: "平台通知" },
-    { value: "success", label: "状态恢复" },
-    { value: "warning", label: "服务提醒" },
-    { value: "critical", label: "重要通知" },
-];
-
-const levelMeta: Record<AnnouncementLevel, { label: string; color: string; icon: typeof Info }> = {
-    info: { label: "平台通知", color: "blue", icon: Info },
-    success: { label: "状态恢复", color: "green", icon: Wrench },
-    warning: { label: "服务提醒", color: "orange", icon: CircleAlert },
-    critical: { label: "重要通知", color: "red", icon: ShieldAlert },
-};
-
-export default function AdminAnnouncementsPanel() {
+export default function AdminAnnouncementsPanel({
+    publishOpen,
+    publishBlocked,
+    publishReturnFocus,
+    onPublishOpenChange,
+    onPublishBlockedChange,
+}: {
+    publishOpen: boolean;
+    publishBlocked: boolean;
+    publishReturnFocus: HTMLElement | null;
+    onPublishOpenChange: (open: boolean) => void;
+    onPublishBlockedChange: (blocked: boolean) => void;
+}) {
     const { message } = App.useApp();
     const [form] = Form.useForm<AnnouncementFormValues>();
     const [announcements, setAnnouncements] = useState<SystemAnnouncement[]>([]);
@@ -44,164 +49,607 @@ export default function AdminAnnouncementsPanel() {
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(20);
     const [total, setTotal] = useState(0);
-    const [loading, setLoading] = useState(false);
-    const [modalOpen, setModalOpen] = useState(false);
-    const [publishing, setPublishing] = useState(false);
-    const [closingId, setClosingId] = useState("");
+    const [loading, setLoading] = useState(true);
+    const [listError, setListError] = useState("");
+    const [editingAnnouncement, setEditingAnnouncement] = useState<SystemAnnouncement | null>(null);
+    const [pendingSave, setPendingSave] = useState<PendingAnnouncement | null>(null);
+    const [saving, setSaving] = useState(false);
+    const [imagePreviewUrl, setImagePreviewUrl] = useState("");
+    const [draftImageResourceId, setDraftImageResourceId] = useState("");
+    const [imageUploading, setImageUploading] = useState(false);
+    const [closingIds, setClosingIds] = useState<Set<string>>(() => new Set());
+    const [pendingReview, setPendingReview] = useState<AnnouncementPendingReview | null>(() => readAnnouncementPendingReview());
+    const [uncertainListReady, setUncertainListReady] = useState(false);
+    const [reconciliationLoading, setReconciliationLoading] = useState(false);
+    const [reconciliationSummary, setReconciliationSummary] = useState("");
+    const [listRefreshNonce, setListRefreshNonce] = useState(0);
+    const listRequestRef = useRef(0);
+    const reconciliationRequestRef = useRef(0);
+    const saveInFlightRef = useRef(false);
+    const closeInFlightRef = useRef(new Set<string>());
+    const writeBlockedRef = useRef(publishBlocked);
+    const editorReturnFocusRef = useRef<HTMLElement | null>(null);
+    const imageInputRef = useRef<HTMLInputElement | null>(null);
+    writeBlockedRef.current = publishBlocked;
+    const watchedTitle = Form.useWatch("title", form);
+    const watchedContent = Form.useWatch("content", form);
+    const watchedLevel = Form.useWatch("level", form);
+    const watchedPinned = Form.useWatch("pinned", form);
 
-    const reload = useCallback(async () => {
+    const reload = async (targetPage = page, targetPageSize = pageSize, queryOverride?: { keyword?: string; status?: "all" | AnnouncementStatus }) => {
+        const requestId = ++listRequestRef.current;
+        const queryKeyword = (queryOverride?.keyword ?? debouncedKeyword).trim();
+        const queryStatus = queryOverride?.status ?? status;
         setLoading(true);
+        setListError("");
+        setAnnouncements([]);
+        setTotal(0);
         try {
-            const data = await listAdminAnnouncements({ keyword: debouncedKeyword || undefined, status: status === "all" ? undefined : status, page, limit: pageSize });
-            setAnnouncements(data.announcements || []);
-            setTotal(data.total || 0);
+            const data = assertAnnouncementListResult(
+                await listAdminAnnouncements({
+                    keyword: queryKeyword || undefined,
+                    status: queryStatus === "all" ? undefined : queryStatus,
+                    page: targetPage,
+                    pageSize: targetPageSize,
+                }),
+                targetPage,
+                targetPageSize,
+            );
+            if (requestId !== listRequestRef.current) return false;
+            const lastPage = Math.max(1, Math.ceil(data.total / targetPageSize));
+            if (targetPage > lastPage) {
+                setPage(lastPage);
+                return true;
+            }
+            setAnnouncements(data.announcements);
+            setTotal(data.total);
+            return true;
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "读取公告列表失败");
+            if (requestId === listRequestRef.current) {
+                const detail = error instanceof Error ? error.message : "读取公告列表失败";
+                setListError(detail);
+                message.error(detail);
+            }
+            return false;
         } finally {
-            setLoading(false);
+            if (requestId === listRequestRef.current) setLoading(false);
         }
-    }, [debouncedKeyword, message, page, pageSize, status]);
-
-    useEffect(() => {
-        void reload();
-    }, [reload]);
-
-    const openPublishModal = () => {
-        form.setFieldsValue({ title: "", content: "", level: "info" });
-        setModalOpen(true);
     };
 
-    const publish = async () => {
-        const values = await form.validateFields();
-        setPublishing(true);
+    useEffect(() => {
+        const reconciliationRequestId = ++reconciliationRequestRef.current;
+        const shouldReconcile = publishBlocked && Boolean(pendingReview) && page === 1 && !debouncedKeyword.trim() && status === "all";
+        if (!shouldReconcile) setReconciliationLoading(false);
+        void (async () => {
+            const loaded = await reload(page, pageSize);
+            if (!shouldReconcile || !pendingReview) return;
+            setUncertainListReady(false);
+            if (!loaded || reconciliationRequestId !== reconciliationRequestRef.current) return;
+            setReconciliationLoading(true);
+            setReconciliationSummary("正在定位待核对公告…");
+            try {
+                const summary = await inspectPendingReview(pendingReview);
+                if (reconciliationRequestId !== reconciliationRequestRef.current) return;
+                setReconciliationSummary(summary);
+                setUncertainListReady(true);
+            } catch (error) {
+                if (reconciliationRequestId !== reconciliationRequestRef.current) return;
+                setReconciliationSummary(error instanceof Error ? `自动核对失败：${error.message}` : "自动核对失败，请重新刷新。");
+            } finally {
+                if (reconciliationRequestId === reconciliationRequestRef.current) setReconciliationLoading(false);
+            }
+        })();
+    }, [debouncedKeyword, listRefreshNonce, page, pageSize, pendingReview, publishBlocked, status]);
+
+    useEffect(() => {
+        if (!publishOpen) return;
+        if (publishReturnFocus) editorReturnFocusRef.current = publishReturnFocus;
+        setEditingAnnouncement(null);
+        form.setFieldsValue(DEFAULT_ANNOUNCEMENT);
+        setImagePreviewUrl("");
+        setDraftImageResourceId("");
+    }, [form, publishOpen, publishReturnFocus]);
+
+    const editorOpen = publishOpen || Boolean(editingAnnouncement);
+    const discardDraftImage = async () => {
+        if (!draftImageResourceId) return;
+        await discardAdminAnnouncementImage(draftImageResourceId);
+        setDraftImageResourceId("");
+    };
+
+    const uploadAnnouncementImage = async (event: ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        if (!file) return;
+        if (!file.type.startsWith("image/")) {
+            message.warning("公告配图必须是图片文件");
+            return;
+        }
+        if (file.size > 10 * 1024 * 1024) {
+            message.warning("公告配图不能超过 10MB");
+            return;
+        }
+        setImageUploading(true);
         try {
-            await createAdminAnnouncement({ title: values.title.trim(), content: values.content.trim(), level: values.level });
-            setModalOpen(false);
-            setPage(1);
-            await reload();
-            message.success("公告已发布");
+            if (draftImageResourceId) await discardDraftImage();
+            const { resource } = await uploadAdminAnnouncementImage(file);
+            form.setFieldValue("imageResourceId", resource.id);
+            setDraftImageResourceId(resource.id);
+            setImagePreviewUrl(resourceFileUrl(resource.id));
+            message.success("公告配图已上传");
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "发布公告失败");
+            message.error(error instanceof Error ? error.message : "公告配图上传失败");
         } finally {
-            setPublishing(false);
+            setImageUploading(false);
+        }
+    };
+
+    const clearAnnouncementImage = async () => {
+        setImageUploading(true);
+        try {
+            await discardDraftImage();
+            form.setFieldValue("imageResourceId", "");
+            setImagePreviewUrl("");
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "公告配图清理失败");
+        } finally {
+            setImageUploading(false);
+        }
+    };
+
+    const closeEditor = async () => {
+        if (saving || pendingSave || imageUploading) return;
+        setImageUploading(true);
+        try {
+            await discardDraftImage();
+            onPublishOpenChange(false);
+            setEditingAnnouncement(null);
+            setImagePreviewUrl("");
+            form.resetFields();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "公告配图草稿清理失败，请重试");
+        } finally {
+            setImageUploading(false);
+        }
+    };
+
+    const openEditDrawer = (announcement: SystemAnnouncement) => {
+        if (publishBlocked || !isKnownAnnouncementStatus(announcement.status)) return;
+        if (document.activeElement instanceof HTMLElement) editorReturnFocusRef.current = document.activeElement;
+        onPublishOpenChange(false);
+        setEditingAnnouncement(announcement);
+        form.setFieldsValue({
+            title: announcement.title,
+            content: announcement.content,
+            imageResourceId: announcement.imageResourceId || "",
+            level: announcement.level,
+            pinned: announcement.pinned,
+        });
+        setImagePreviewUrl(announcementImageUrl(announcement));
+        setDraftImageResourceId("");
+    };
+
+    const previewSave = (values: AnnouncementFormValues) => {
+        if (writeBlockedRef.current) {
+            message.warning("请先完成上一次公告操作的核对");
+            return;
+        }
+        const normalized: AnnouncementFormValues = {
+            title: values.title.trim(),
+            content: values.content.trim(),
+            imageResourceId: values.imageResourceId?.trim() || "",
+            level: values.level,
+            pinned: Boolean(values.pinned),
+        };
+        if (editingAnnouncement) {
+            setPendingSave({
+                ...normalized,
+                mode: "update",
+                id: editingAnnouncement.id,
+                previousStatus: editingAnnouncement.status,
+                previousPublishedAt: editingAnnouncement.publishedAt,
+                previousTitle: editingAnnouncement.title,
+            });
+        } else {
+            setPendingSave({ ...normalized, mode: "create" });
+        }
+    };
+
+    const saveAnnouncement = async () => {
+        if (!pendingSave || saveInFlightRef.current) return;
+        if (writeBlockedRef.current) {
+            message.warning("请先完成上一次公告操作的核对");
+            return;
+        }
+        saveInFlightRef.current = true;
+        setSaving(true);
+        const isUpdate = pendingSave.mode === "update";
+        const requestedAt = new Date().toISOString();
+        try {
+            const input = {
+                title: pendingSave.title,
+                content: pendingSave.content,
+                imageResourceId: pendingSave.imageResourceId?.trim() || "",
+                level: pendingSave.level,
+                pinned: pendingSave.pinned,
+            };
+            const result = isUpdate ? await updateAdminAnnouncement(pendingSave.id, input) : await createAdminAnnouncement(input);
+            assertAnnouncementMutationResult(result, "active", isUpdate ? pendingSave.id : undefined, input);
+            setDraftImageResourceId("");
+            setImagePreviewUrl("");
+            setPendingSave(null);
+            setEditingAnnouncement(null);
+            onPublishOpenChange(false);
+            form.resetFields();
+            setKeyword("");
+            setStatus("all");
+            setPage(1);
+            setListRefreshNonce((value) => value + 1);
+            message.success(isUpdate ? "公告已更新并重新发布" : "公告已发布");
+        } catch (error) {
+            const detail = error instanceof Error ? error.message : isUpdate ? "重新发布公告失败" : "发布公告失败";
+            if (isMutationResultUncertain(error)) {
+                writeBlockedRef.current = true;
+                setPendingSave(null);
+                setEditingAnnouncement(null);
+                onPublishOpenChange(false);
+                form.resetFields();
+                setDraftImageResourceId("");
+                setImagePreviewUrl("");
+                onPublishBlockedChange(true);
+                setKeyword("");
+                setStatus("all");
+                setPage(1);
+                setUncertainListReady(false);
+                const notice = `上一次${isUpdate ? "重新发布" : "发布"}请求的结果暂时无法确认：${detail}。系统已切换到未筛选列表，请核对最新发布时间与内容。核对完成前，公告写操作已暂停。`;
+                const review: AnnouncementPendingReview = {
+                    operation: isUpdate ? "update" : "create",
+                    targetId: isUpdate ? pendingSave.id : undefined,
+                    previousTitle: isUpdate ? pendingSave.previousTitle : undefined,
+                    title: pendingSave.title,
+                    content: pendingSave.content,
+                    imageResourceId: pendingSave.imageResourceId,
+                    level: pendingSave.level,
+                    pinned: pendingSave.pinned,
+                    notice,
+                    requestedAt,
+                };
+                setPendingReview(review);
+                setReconciliationSummary("");
+                writeAnnouncementPendingReview(review);
+                setListRefreshNonce((value) => value + 1);
+                message.warning({ content: "公告发布结果待核对，系统没有自动重试。请检查完整列表后再继续。", duration: 7 });
+            } else {
+                message.error(detail);
+            }
+        } finally {
+            saveInFlightRef.current = false;
+            setSaving(false);
         }
     };
 
     const closeAnnouncement = async (announcement: SystemAnnouncement) => {
-        setClosingId(announcement.id);
+        if (closeInFlightRef.current.has(announcement.id)) return;
+        if (writeBlockedRef.current) {
+            message.warning("请先完成上一次公告操作的核对");
+            return;
+        }
+        closeInFlightRef.current.add(announcement.id);
+        setClosingIds((current) => new Set(current).add(announcement.id));
+        let reconciliationRequired = false;
+        const requestedAt = new Date().toISOString();
         try {
-            await closeAdminAnnouncement(announcement.id);
-            await reload();
+            const result = await closeAdminAnnouncement(announcement.id);
+            assertAnnouncementMutationResult(result, "closed", announcement.id, announcement);
             message.success("公告已关闭");
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "关闭公告失败");
+            const detail = error instanceof Error ? error.message : "关闭公告失败";
+            if (isMutationResultUncertain(error)) {
+                writeBlockedRef.current = true;
+                reconciliationRequired = true;
+                onPublishBlockedChange(true);
+                setKeyword("");
+                setStatus("all");
+                setPage(1);
+                setUncertainListReady(false);
+                const notice = `上一次关闭请求的结果暂时无法确认：${detail}。系统已切换到未筛选列表，请核对该公告的最新状态。核对完成前，公告写操作已暂停。`;
+                const review: AnnouncementPendingReview = {
+                    operation: "close",
+                    targetId: announcement.id,
+                    title: announcement.title,
+                    content: announcement.content,
+                    level: announcement.level,
+                    notice,
+                    requestedAt,
+                };
+                setPendingReview(review);
+                setReconciliationSummary("");
+                writeAnnouncementPendingReview(review);
+                setListRefreshNonce((value) => value + 1);
+                message.warning({ content: "公告关闭结果待核对，系统没有自动重试。", duration: 7 });
+            } else message.error(detail);
         } finally {
-            setClosingId("");
+            if (!reconciliationRequired) setListRefreshNonce((value) => value + 1);
+            closeInFlightRef.current.delete(announcement.id);
+            setClosingIds((current) => {
+                const next = new Set(current);
+                next.delete(announcement.id);
+                return next;
+            });
         }
     };
 
     const columns: ColumnsType<SystemAnnouncement> = [
+        { title: "发布时间", dataIndex: "publishedAt", width: 125, render: (value: string) => <AdminRecordTime value={value} /> },
         {
-            title: "公告内容",
+            title: "公告",
             dataIndex: "title",
-            minWidth: 360,
+            width: 390,
             render: (_, announcement) => (
-                <div className="min-w-0 py-0.5">
-                    <div className="truncate text-sm font-medium text-foreground" title={announcement.title}>{announcement.title}</div>
-                    <div className="mt-1 line-clamp-2 whitespace-pre-wrap text-xs leading-5 text-foreground/50">{announcement.content}</div>
+                <div className="flex min-w-0 items-center gap-3 py-0.5">
+                    {announcement.imageUrl ? <img src={announcementImageUrl(announcement)} alt="" loading="lazy" decoding="async" className="size-12 shrink-0 rounded-md border border-border/70 bg-muted/20 object-contain p-0.5" /> : null}
+                    <AdminRecordCell primary={announcement.title} secondary={<AnnouncementContent content={announcement.content} className="admin-announcement-list-content" />} />
                 </div>
             ),
         },
         {
-            title: "级别",
+            title: "展示",
+            dataIndex: "pinned",
+            width: 90,
+            align: "center",
+            render: (pinned: boolean) => (pinned ? <AdminFieldTag>置顶</AdminFieldTag> : <span className="text-xs text-foreground/50">普通</span>),
+        },
+        {
+            title: "类型",
             dataIndex: "level",
-            width: 120,
-            render: (level: AnnouncementLevel) => {
-                const meta = levelMeta[level] || levelMeta.info;
-                const Icon = meta.icon;
-                return <Tag color={meta.color} icon={<Icon className="size-3" />}>{meta.label}</Tag>;
-            },
+            width: 105,
+            align: "center",
+            render: renderAnnouncementLevel,
         },
         {
-            title: "状态",
-            dataIndex: "status",
-            width: 100,
-            render: (value: AnnouncementStatus) => value === "active" ? <Tag color="green">发布中</Tag> : <Tag>已关闭</Tag>,
-        },
-        {
-            title: "发布时间",
-            dataIndex: "publishedAt",
-            width: 170,
-            render: formatDateTime,
-        },
-        {
-            title: "关闭时间",
-            dataIndex: "closedAt",
-            width: 170,
-            render: (value?: string) => value ? formatDateTime(value) : "--",
+            title: "发布状态",
+            width: 160,
+            render: (_, announcement) => <AnnouncementLifecycle announcement={announcement} />,
         },
         {
             title: "操作",
             key: "actions",
-            fixed: "right",
-            width: 100,
-            render: (_, announcement) => announcement.status === "active" ? (
-                <Popconfirm title="关闭这条公告？" description="关闭后用户公告中心将不再展示，历史记录会保留。" okText="关闭公告" cancelText="取消" onConfirm={() => void closeAnnouncement(announcement)}>
-                    <Button type="text" danger size="small" loading={closingId === announcement.id}>关闭</Button>
-                </Popconfirm>
-            ) : <span className="text-xs text-foreground/35">已结束</span>,
+            width: 200,
+            align: "center",
+            render: (_, announcement) => (
+                <div className="flex justify-center">
+                    <AdminRowActions
+                        primary={{
+                            label: !isKnownAnnouncementStatus(announcement.status) ? "状态待核对" : announcement.status === "closed" ? "重新发布" : "编辑发布",
+                            icon: announcement.status === "closed" ? <RefreshCw className="size-3.5" /> : <PencilLine className="size-3.5" />,
+                            disabled: publishBlocked || closingIds.has(announcement.id) || !isKnownAnnouncementStatus(announcement.status),
+                            onClick: () => openEditDrawer(announcement),
+                        }}
+                        actions={
+                            announcement.status === "active"
+                                ? [
+                                      {
+                                          key: "close",
+                                          label: "关闭公告",
+                                          danger: true,
+                                          disabled: publishBlocked || closingIds.has(announcement.id),
+                                          confirm: {
+                                              title: `关闭“${announcement.title}”？`,
+                                              description: "关闭后服务端将不再下发该公告；已打开的页面会在下一次同步后移除（通常 5 分钟内），历史记录仍会保留。",
+                                              okText: "确认关闭",
+                                          },
+                                          onClick: () => closeAnnouncement(announcement),
+                                      },
+                                  ]
+                                : []
+                        }
+                    />
+                </div>
+            ),
         },
     ];
+    const hasFilters = Boolean(keyword.trim() || status !== "all");
 
     return (
-        <>
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
-                <div className="flex min-w-0 items-center gap-3">
-                    <span className="grid size-9 shrink-0 place-items-center rounded-full border border-border bg-muted/45 text-foreground"><BellRing className="size-4" /></span>
-                    <div className="min-w-0">
-                        <div className="text-sm font-medium text-foreground">共保留 {total} 条公告记录</div>
-                        <div className="mt-0.5 text-xs text-foreground/50">关闭公告会立即从用户公告中心移除</div>
+        <div className="admin-announcements flex min-h-0 flex-1 flex-col">
+            {pendingReview ? (
+                <div className="admin-announcement-uncertain-notice" role="alert">
+                    <div className="admin-announcement-uncertain-copy">
+                        <strong>公告结果待核对</strong>
+                        <p>{pendingReview.notice}</p>
+                        <dl className="admin-announcement-review-target">
+                            <div>
+                                <dt>待核对操作</dt>
+                                <dd>{formatPendingReviewOperation(pendingReview.operation)}</dd>
+                            </div>
+                            <div>
+                                <dt>公告标题</dt>
+                                <dd>{pendingReview.title}</dd>
+                            </div>
+                            <div>
+                                <dt>目标 ID</dt>
+                                <dd>{pendingReview.targetId || "新公告（响应中未取得 ID）"}</dd>
+                            </div>
+                            <div>
+                                <dt>请求时间</dt>
+                                <dd>{formatDateTime(pendingReview.requestedAt)}</dd>
+                            </div>
+                            <div className="is-wide">
+                                <dt>请求正文</dt>
+                                <dd>
+                                    <AnnouncementContent content={pendingReview.content} className="admin-announcement-review-content" />
+                                </dd>
+                            </div>
+                            <div className="is-wide" aria-live="polite">
+                                <dt>自动定位结果</dt>
+                                <dd>{reconciliationSummary || "刷新完整列表后将自动定位待核对记录。"}</dd>
+                            </div>
+                        </dl>
+                    </div>
+                    <div className="admin-announcement-uncertain-actions">
+                        <Button
+                            loading={loading || reconciliationLoading}
+                            onClick={() => {
+                                setKeyword("");
+                                setStatus("all");
+                                setPage(1);
+                                setUncertainListReady(false);
+                                setReconciliationSummary("");
+                                setListRefreshNonce((value) => value + 1);
+                            }}
+                        >
+                            刷新完整列表
+                        </Button>
+                        <Button
+                            type="primary"
+                            disabled={!uncertainListReady || loading || reconciliationLoading}
+                            onClick={() => {
+                                setPendingReview(null);
+                                setUncertainListReady(false);
+                                setReconciliationSummary("");
+                                clearAnnouncementPendingReview();
+                                onPublishBlockedChange(false);
+                                message.success("已恢复公告发布操作");
+                            }}
+                        >
+                            我已核对，恢复发布
+                        </Button>
                     </div>
                 </div>
-                <Button type="primary" icon={<Plus className="size-4" />} onClick={openPublishModal}>发布公告</Button>
-            </div>
+            ) : null}
 
-            <ListToolbar active={Boolean(keyword || status !== "all")} onReset={() => { setKeyword(""); setStatus("all"); setPage(1); }}>
-                <Input allowClear className="w-full sm:w-80" prefix={<Search className="size-4 text-foreground/40" />} value={keyword} placeholder="搜索公告标题或正文" onChange={(event) => { setKeyword(event.target.value); setPage(1); }} />
-                <Select className="w-32" value={status} onChange={(value) => { setStatus(value); setPage(1); }} options={[{ label: "全部状态", value: "all" }, { label: "发布中", value: "active" }, { label: "已关闭", value: "closed" }]} />
-            </ListToolbar>
-            <TableSurface>
-                <Table
-                    className="app-data-table"
-                    size="middle"
-                    rowKey="id"
-                    loading={loading}
-                    columns={columns}
-                    dataSource={announcements}
-                    pagination={{ current: page, pageSize, total, showSizeChanger: true, pageSizeOptions: [20, 50, 100], showTotal: (value, range) => `${range[0]}-${range[1]} / 共 ${value} 条`, onChange: (nextPage, nextPageSize) => { setPage(nextPageSize !== pageSize ? 1 : nextPage); setPageSize(nextPageSize); } }}
-                    scroll={{ x: 1020 }}
+            <section className="flex min-h-0 flex-1" aria-label="系统公告列表">
+                <AdminDataTable
+                    toolbar={
+                        <Input
+                            allowClear
+                            disabled={publishBlocked}
+                            aria-label="搜索系统公告"
+                            className="app-list-search"
+                            prefix={<Search className="size-4 text-foreground/40" />}
+                            value={keyword}
+                            placeholder="搜索公告标题或正文"
+                            onChange={(event) => {
+                                setKeyword(event.target.value);
+                                setPage(1);
+                            }}
+                        />
+                    }
+                    toolbarActive={hasFilters}
+                    toolbarFilters={
+                        <Select<"all" | AnnouncementStatus>
+                            aria-label="按公告状态筛选"
+                            className="admin-announcement-status-filter w-32"
+                            disabled={publishBlocked}
+                            value={status}
+                            onChange={(value) => {
+                                setStatus(value);
+                                setPage(1);
+                            }}
+                            options={[
+                                { label: "全部状态", value: "all" },
+                                { label: "发布中", value: "active" },
+                                { label: "已关闭", value: "closed" },
+                            ]}
+                        />
+                    }
+                    onReset={() => {
+                        setKeyword("");
+                        setStatus("all");
+                        setPage(1);
+                    }}
+                    trailing={
+                        <Button
+                            type="text"
+                            size="small"
+                            icon={<RefreshCw className="size-3.5" />}
+                            loading={loading || reconciliationLoading}
+                            onClick={() => {
+                                if (publishBlocked) {
+                                    setUncertainListReady(false);
+                                    setReconciliationSummary("");
+                                    setListRefreshNonce((value) => value + 1);
+                                } else void reload();
+                            }}
+                        >
+                            刷新
+                        </Button>
+                    }
+                    table={{ rowKey: "id", size: "small", loading, pagination: false, columns, dataSource: announcements, tableLayout: "fixed", scroll: { x: 1070 } }}
+                    empty={
+                        <AdminTableEmpty
+                            filtered={hasFilters}
+                            title={listError ? "公告读取失败" : !hasFilters ? "暂无系统公告" : undefined}
+                            description={listError || (!hasFilters ? "发布后的公告会在这里展示状态和历史记录。" : undefined)}
+                            action={
+                                !listError && !hasFilters && !publishBlocked ? (
+                                    <Button
+                                        type="primary"
+                                        icon={<Plus className="size-4" />}
+                                        onClick={(event) => {
+                                            editorReturnFocusRef.current = event.currentTarget;
+                                            onPublishOpenChange(true);
+                                        }}
+                                    >
+                                        发布首条公告
+                                    </Button>
+                                ) : undefined
+                            }
+                        />
+                    }
+                    footer={
+                        <PaginationBar
+                            alwaysShow
+                            current={page}
+                            pageSize={pageSize}
+                            total={total}
+                            onChange={(nextPage, nextPageSize) => {
+                                setPage(nextPageSize !== pageSize ? 1 : nextPage);
+                                setPageSize(nextPageSize);
+                            }}
+                        />
+                    }
                 />
-            </TableSurface>
+            </section>
 
-            <Modal title="发布系统公告" open={modalOpen} width={680} centered okText="立即发布" cancelText="取消" confirmLoading={publishing} onOk={() => void publish()} onCancel={() => setModalOpen(false)} destroyOnHidden>
-                <Form form={form} layout="vertical" className="pt-3" requiredMark={false}>
-                    <Form.Item name="title" label="公告标题" rules={[{ required: true, whitespace: true, message: "请填写公告标题" }, { max: 120, message: "标题不能超过 120 个字符" }]}>
-                        <Input maxLength={120} showCount placeholder="例如：视频模型已恢复正常使用" />
-                    </Form.Item>
-                    <Form.Item name="level" label="公告级别" rules={[{ required: true, message: "请选择公告级别" }]}>
-                        <Select options={levelOptions} />
-                    </Form.Item>
-                    <Form.Item name="content" label="公告正文" rules={[{ required: true, whitespace: true, message: "请填写公告正文" }, { max: 4000, message: "正文不能超过 4000 个字符" }]}>
-                        <Input.TextArea maxLength={4000} showCount autoSize={{ minRows: 6, maxRows: 12 }} placeholder="填写服务状态、影响范围和用户需要采取的操作" />
-                    </Form.Item>
-                </Form>
-            </Modal>
-        </>
+            <AnnouncementEditor
+                open={editorOpen}
+                editingAnnouncement={editingAnnouncement}
+                form={form}
+                pending={pendingSave}
+                saving={saving}
+                publishBlocked={publishBlocked}
+                returnFocusElement={editorReturnFocusRef.current || publishReturnFocus}
+                watchedTitle={watchedTitle}
+                watchedContent={watchedContent}
+                watchedLevel={watchedLevel}
+                watchedPinned={watchedPinned}
+                imagePreviewUrl={imagePreviewUrl}
+                imageUploading={imageUploading}
+                imageInputRef={imageInputRef}
+                onClose={closeEditor}
+                onPreview={previewSave}
+                onPendingChange={setPendingSave}
+                onUploadImage={uploadAnnouncementImage}
+                onClearImage={() => void clearAnnouncementImage()}
+                onConfirm={() => void saveAnnouncement()}
+            />
+        </div>
     );
 }
 
-function formatDateTime(value: string) {
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return "--";
-    return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(date).replaceAll("/", "-");
+function AnnouncementLifecycle({ announcement }: { announcement: SystemAnnouncement }) {
+    const active = announcement.status === "active";
+    const closed = announcement.status === "closed";
+    return (
+        <div className="admin-announcement-lifecycle">
+            <AdminStatusBadge label={active ? "发布中" : closed ? "已关闭" : "未知状态"} tone={active ? "success" : "neutral"} />
+            {closed ? <span>关闭 {formatDateTime(announcement.closedAt)}</span> : null}
+        </div>
+    );
+}
+
+function renderAnnouncementLevel(level: AnnouncementLevel) {
+    const meta = levelMeta[level] || levelMeta.info;
+    return <AdminStatusBadge label={meta.label} tone={meta.tone} />;
 }

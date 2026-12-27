@@ -4,35 +4,21 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
-	"infinite-canvas/backend/internal/service"
+	"yingce/backend/internal/service"
 
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	maxCustomRelayBodyBytes          int64 = 32 << 20
-	maxCustomRelayModelResponseBytes int64 = 4 << 20
-	maxCustomRelayJSONResponseBytes  int64 = 16 << 20
-	maxCustomRelayErrorResponseBytes int64 = 64 << 10
-	maxCustomRelayStreamBytes        int64 = 32 << 20
-	maxCustomRelayConcurrency              = 4
-	customRelayHTTPTimeout                 = 10 * time.Minute
-)
+const maxCustomRelayErrorResponseBytes int64 = 64 << 10
 
-var (
-	customRelayClient = service.CustomRelayHTTPClient
-	customRelayActive = struct {
-		sync.Mutex
-		users map[string]int
-	}{users: map[string]int{}}
-)
+var customRelayClient = service.CustomRelayHTTPClient
 
 func RegisterCustomRelayRoutes(r *gin.RouterGroup, svc *service.Service) {
 	r.Any("/ai/custom", func(c *gin.Context) {
@@ -41,19 +27,34 @@ func RegisterCustomRelayRoutes(r *gin.RouterGroup, svc *service.Service) {
 			failService(c, err)
 			return
 		}
-		if !enforceRateLimit(c, "custom-relay:"+user.ID, 120, time.Minute) {
+		if err := svc.RequireFeature(service.FeatureCustomChannels); err != nil {
+			failService(c, err)
 			return
 		}
-		if !acquireCustomRelaySlot(user.ID) {
+		policy, available := loadRuntimePolicy(c, svc)
+		if !available || !enforceRateLimit(c, "custom-relay:"+user.ID, policy.Request.CustomRelayPerMinute, time.Minute) {
+			return
+		}
+		ttl := time.Duration(policy.Request.CustomRelayTimeoutMinutes+1) * time.Minute
+		release, acquired, err := svc.AcquireCustomRelaySlot(c.Request.Context(), user.ID, policy.Request.CustomRelayConcurrency, ttl)
+		if err != nil {
+			fail(c, http.StatusServiceUnavailable, errors.New("自定义渠道并发协调服务不可用"))
+			return
+		}
+		if !acquired {
 			fail(c, http.StatusTooManyRequests, errors.New("自定义渠道并发请求过多，请等待已有请求完成"))
 			return
 		}
-		defer releaseCustomRelaySlot(user.ID)
-		proxyCustomRelayRequest(c)
+		defer release()
+		proxyCustomRelayRequestWithService(c, policy.Request, svc)
 	})
 }
 
-func proxyCustomRelayRequest(c *gin.Context) {
+func proxyCustomRelayRequest(c *gin.Context, policy service.RuntimeRequestPolicy) {
+	proxyCustomRelayRequestWithService(c, policy, nil)
+}
+
+func proxyCustomRelayRequestWithService(c *gin.Context, policy service.RuntimeRequestPolicy, svc *service.Service) {
 	target, err := service.ValidateCustomRelayURL(c.GetHeader("X-Canvas-Upstream-URL"))
 	if err != nil {
 		failService(c, err)
@@ -72,16 +73,22 @@ func proxyCustomRelayRequest(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, err)
 		return
 	}
-	if c.Request.ContentLength > maxCustomRelayBodyBytes {
-		fail(c, http.StatusRequestEntityTooLarge, errors.New("自定义渠道请求不能超过 32MB"))
+	headers, err := service.DecodeRelayOutboundHeaders(c.GetHeader(service.CustomRelayHeadersHeader))
+	if err != nil {
+		failService(c, err)
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxCustomRelayBodyBytes)
+	requestLimit := policy.CustomRelayRequestMB << 20
+	if c.Request.ContentLength > requestLimit {
+		fail(c, http.StatusRequestEntityTooLarge, errors.New("自定义渠道请求超过配置上限"))
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, requestLimit)
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		var maxBytesError *http.MaxBytesError
 		if errors.As(err, &maxBytesError) {
-			fail(c, http.StatusRequestEntityTooLarge, errors.New("自定义渠道请求不能超过 32MB"))
+			fail(c, http.StatusRequestEntityTooLarge, errors.New("自定义渠道请求超过配置上限"))
 			return
 		}
 		fail(c, http.StatusBadRequest, errors.New("读取自定义渠道请求失败"))
@@ -104,28 +111,36 @@ func proxyCustomRelayRequest(c *gin.Context) {
 	} else {
 		upstreamReq.Header.Set("Accept", "application/json")
 	}
-	upstreamReq.Header.Set("User-Agent", "InfiniteCanvas/custom-channel-relay")
+	service.ApplyOutboundHeaders(upstreamReq, headers)
+	service.ApplyDefaultOutboundHeaders(upstreamReq)
 	if apiFormat == "gemini" {
 		upstreamReq.Header.Set("x-goog-api-key", apiKey)
+		if strings.HasSuffix(target.Path, "/v1beta/interactions") {
+			upstreamReq.Header.Set("Api-Revision", "2026-05-20")
+		}
+	} else if apiFormat == "claude" {
+		upstreamReq.Header.Set("x-api-key", apiKey)
+		upstreamReq.Header.Set("anthropic-version", "2023-06-01")
 	} else {
 		upstreamReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	resp, err := customRelayClient(customRelayHTTPTimeout).Do(upstreamReq)
+	resp, err := customRelayClient(time.Duration(policy.CustomRelayTimeoutMinutes) * time.Minute).Do(upstreamReq)
 	if err != nil {
-		fail(c, http.StatusBadGateway, errors.New("自定义渠道上游连接失败"))
+		fail(c, http.StatusBadGateway, errors.New(userFacingRelayError(svc, errors.New("自定义渠道上游连接失败"))))
 		return
 	}
 	defer resp.Body.Close()
-	writeCustomRelayResponse(c, resp, apiKey, c.Request.Method == http.MethodGet)
+	allowBinary := customVideoContentPath.MatchString(target.EscapedPath()) || strings.HasSuffix(target.Path, "/audio/speech")
+	writeCustomRelayResponse(c, svc, resp, apiKey, policy.CustomRelayResponseMB<<20, allowBinary)
 }
 
-func writeCustomRelayResponse(c *gin.Context, resp *http.Response, apiKey string, modelList bool) {
+func writeCustomRelayResponse(c *gin.Context, svc *service.Service, resp *http.Response, apiKey string, responseLimit int64, allowBinary bool) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		writeCustomRelayError(c, resp, apiKey, mediaType)
+		writeCustomRelayError(c, svc, resp, apiKey, mediaType)
 		return
 	}
 	if mediaType == "text/event-stream" {
@@ -133,48 +148,77 @@ func writeCustomRelayResponse(c *gin.Context, resp *http.Response, apiKey string
 		c.Header("X-Accel-Buffering", "no")
 		c.Status(resp.StatusCode)
 		c.Writer.WriteHeaderNow()
-		copyCustomRelayStream(c, resp.Body, apiKey)
+		copyCustomRelayStream(c, resp.Body, apiKey, responseLimit)
+		return
+	}
+	if allowBinary && (strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/") || mediaType == "application/octet-stream") {
+		body, err := readLimitedRelayBody(resp.Body, responseLimit)
+		if err != nil {
+			fail(c, http.StatusBadGateway, errors.New(userFacingRelayError(svc, errors.New("自定义渠道上游返回了过大的媒体文件"))))
+			return
+		}
+		c.Data(resp.StatusCode, mediaType, body)
 		return
 	}
 	if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
-		fail(c, http.StatusBadGateway, errors.New("自定义渠道上游返回了不支持的内容类型"))
+		fail(c, http.StatusBadGateway, errors.New(userFacingRelayError(svc, errors.New("自定义渠道上游返回了不支持的内容类型"))))
 		return
 	}
-	limit := maxCustomRelayJSONResponseBytes
-	if modelList {
-		limit = maxCustomRelayModelResponseBytes
-	}
+	limit := responseLimit
 	body, err := readLimitedRelayBody(resp.Body, limit)
 	if err != nil || !json.Valid(body) {
-		fail(c, http.StatusBadGateway, errors.New("自定义渠道上游返回无效或过大的 JSON"))
+		fail(c, http.StatusBadGateway, errors.New(userFacingRelayError(svc, errors.New("自定义渠道上游返回无效或过大的 JSON"))))
 		return
 	}
 	body = redactRelaySecret(body, apiKey)
 	c.Data(resp.StatusCode, "application/json; charset=utf-8", body)
 }
 
-func writeCustomRelayError(c *gin.Context, resp *http.Response, apiKey string, mediaType string) {
+func writeCustomRelayError(c *gin.Context, svc *service.Service, resp *http.Response, apiKey string, mediaType string) {
 	body, err := readLimitedRelayBody(resp.Body, maxCustomRelayErrorResponseBytes)
 	if err != nil {
-		fail(c, http.StatusBadGateway, errors.New("自定义渠道上游请求失败"))
+		fail(c, http.StatusBadGateway, errors.New(userFacingRelayError(svc, errors.New("自定义渠道上游请求失败"))))
 		return
 	}
 	body = redactRelaySecret(body, apiKey)
+	rawMessage := strings.TrimSpace(string(body))
+	if intercepted := interceptedRelayText(svc, rawMessage); intercepted != rawMessage {
+		fail(c, resp.StatusCode, errors.New(intercepted))
+		return
+	}
 	if (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")) && json.Valid(body) {
 		c.Data(resp.StatusCode, "application/json; charset=utf-8", body)
 		return
 	}
-	fail(c, resp.StatusCode, errors.New("自定义渠道上游请求失败"))
+	snippet := strings.TrimSpace(string(body))
+	if len(snippet) > 200 {
+		snippet = snippet[:200] + "..."
+	}
+	fail(c, resp.StatusCode, errors.New(userFacingRelayError(svc, fmt.Errorf("自定义渠道上游请求失败（%s）%s", resp.Status, snippet))))
 }
 
-func copyCustomRelayStream(c *gin.Context, source io.Reader, apiKey string) {
+func userFacingRelayError(svc *service.Service, err error) string {
+	if svc == nil {
+		return err.Error()
+	}
+	return svc.UserFacingErrorMessage(err)
+}
+
+func interceptedRelayText(svc *service.Service, raw string) string {
+	if svc == nil {
+		return raw
+	}
+	return svc.InterceptResponseText(raw)
+}
+
+func copyCustomRelayStream(c *gin.Context, source io.Reader, apiKey string, maxBytes int64) {
 	redactor := newRelayStreamRedactor(apiKey)
 	buffer := make([]byte, 32<<10)
 	var written int64
-	for written < maxCustomRelayStreamBytes {
+	for written < maxBytes {
 		read, err := source.Read(buffer)
 		if read > 0 {
-			remaining := maxCustomRelayStreamBytes - written
+			remaining := maxBytes - written
 			if int64(read) > remaining {
 				read = int(remaining)
 			}
@@ -215,26 +259,6 @@ func customRelayAPIKey(value string) (string, error) {
 		return "", errors.New("自定义渠道 API Key 无效")
 	}
 	return apiKey, nil
-}
-
-func acquireCustomRelaySlot(userID string) bool {
-	customRelayActive.Lock()
-	defer customRelayActive.Unlock()
-	if customRelayActive.users[userID] >= maxCustomRelayConcurrency {
-		return false
-	}
-	customRelayActive.users[userID]++
-	return true
-}
-
-func releaseCustomRelaySlot(userID string) {
-	customRelayActive.Lock()
-	defer customRelayActive.Unlock()
-	if customRelayActive.users[userID] <= 1 {
-		delete(customRelayActive.users, userID)
-		return
-	}
-	customRelayActive.users[userID]--
 }
 
 func redactRelaySecret(body []byte, apiKey string) []byte {

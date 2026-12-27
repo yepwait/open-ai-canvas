@@ -1,23 +1,51 @@
-import { forwardRef, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ClipboardEvent, KeyboardEvent, MouseEvent, PointerEvent, TextareaHTMLAttributes } from "react";
+import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ClipboardEvent, DragEvent, KeyboardEvent, TextareaHTMLAttributes } from "react";
 import { createPortal } from "react-dom";
-import { FileText, Image as ImageIcon, Music2, Sparkles, Video } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { observeMovablePopupAnchor } from "@/lib/movable-popup-anchor";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { useThemeStore } from "@/stores/use-theme-store";
-import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
+import { buildAssetMentionReferences, canvasResourceMentionToken, findCanvasResourceAutoLinkMatch, type CanvasResourceAutoLinkMatch, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { useAssetStore } from "@/stores/use-asset-store";
+import { useResolvedCanvasResourceReferences } from "./use-resolved-canvas-resource-references";
+import { InlineReferencePreview, referencePreviewUrl, syncInlineMentionPreviews } from "./canvas-mention-chips";
+import { MentionMenu, clamp, mentionCaretRect, type MentionMenuKeyboard } from "./canvas-mention-menu";
+import { getDisallowedCanvasReferenceTypes, isCanvasReferenceTypeAllowed } from "@/lib/canvas/canvas-resource-mention";
+import type { CanvasNodeTypeId } from "@/types/canvas";
+import { MentionHoverPreview, useMentionHoverPreview } from "./canvas-mention-hover-preview";
+import {
+    editableMentionTokenEndingAt,
+    getEditableSelection,
+    hasMentionTokenBoundary,
+    redrawEditableParts,
+    renderEditableContent,
+    repairEditableMentionBoundaries,
+    serializeEditableSelection,
+    serializeEditableValue,
+    setEditableSelection,
+    splitMentionText,
+    staleEditableMentionParts,
+} from "./canvas-mention-editable";
+import { mapCanvasTextOffset, mergeCanvasText } from "@/lib/canvas/canvas-text-merge";
+import { insertPromptReferenceAtSelection } from "@/lib/canvas/canvas-prompt-editor-size";
+import { observeCanvasEditorWheelZoom } from "@/lib/canvas/canvas-wheel-intent";
+
+export { TOOL_ICON_MAP } from "./canvas-mention-chips";
 
 type MentionState = {
     start: number;
+    end: number;
     query: string;
+    fromShelf?: boolean;
 };
 
-type EditableSelection = {
+export type EditableSelection = {
     start: number;
     end: number;
 };
 
-type MentionTextPart =
+export type MentionTextPart =
     | {
           type: "text";
           text: string;
@@ -28,46 +56,158 @@ type MentionTextPart =
           reference: CanvasResourceReference;
       };
 
-type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "onChange" | "value"> & {
-    value: string;
-    references: CanvasResourceReference[];
-    onChange: (value: string) => void;
-    onSubmit?: () => void;
-    containerClassName?: string;
-    highlightLabels?: boolean;
-    onContentSizeChange?: (height: number) => void;
+export type CanvasResourceMentionTextareaActions = {
+    insertTextAtSelection: (text: string) => boolean;
+    openReferencePicker: () => void;
 };
 
+type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "onChange" | "onSubmit" | "value"> & {
+    value: string;
+    references: CanvasResourceReference[];
+    /** 页面外部入口（如参考图货架）按当前光标/选区插入文本。 */
+    actionsRef?: { current: CanvasResourceMentionTextareaActions | null };
+    onSelectReference?: (reference: CanvasResourceReference, isCurrent?: () => boolean) => CanvasResourceReference | undefined | Promise<CanvasResourceReference | undefined>;
+    onChange: (value: string) => boolean | void;
+    /** modifier：本次是 ⌘/Ctrl+Enter 触发（调用方可据此区分主次动作，例如 Agent 运行中的排队与插话）。 */
+    onSubmit?: (event: { modifier: boolean }) => void;
+    containerClassName?: string;
+    highlightLabels?: boolean;
+    mentionMenuWidth?: number;
+    sendOnEnter?: boolean | "both";
+    onContentSizeChange?: (height: number) => void;
+    includeAssetLibrary?: boolean;
+    referenceTargetType?: CanvasNodeTypeId;
+    activeDropReferenceId?: string | null;
+    onReferenceFilesDrop?: (reference: CanvasResourceReference, files: File[]) => void;
+    autoLinkEnabled?: boolean;
+    mentionMenuLabels?: { connected?: string; search?: string };
+};
+
+// 回车提交语义由调用方决定：false 只在 ⌘/Ctrl+Enter 提交，"both" 两种都提交；Shift+Enter 始终换行。
+function shouldSubmitOnEnter(event: { key: string; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }, sendOnEnter: boolean | "both") {
+    if (event.key !== "Enter" || event.shiftKey) return false;
+    const modifier = event.ctrlKey || event.metaKey;
+    if (sendOnEnter === false) return modifier;
+    if (sendOnEnter === "both") return true;
+    return !modifier;
+}
+
 export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Props>(function CanvasResourceMentionTextarea(
-    { value, references, onChange, onSubmit, onKeyDown, className, containerClassName, style, highlightLabels = true, onContentSizeChange, ...props },
+    {
+        value,
+        references,
+        onSelectReference,
+        onChange,
+        onSubmit,
+        onKeyDown,
+        className,
+        containerClassName,
+        style,
+        highlightLabels = true,
+        mentionMenuWidth = 320,
+        sendOnEnter = true,
+        onContentSizeChange,
+        includeAssetLibrary = false,
+        referenceTargetType,
+        activeDropReferenceId,
+        onReferenceFilesDrop,
+        autoLinkEnabled = false,
+        mentionMenuLabels,
+        actionsRef,
+        ...props
+    },
     forwardedRef,
 ) {
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const rawTheme = useActiveTheme();
+    const assets = useAssetStore((state) => state.assets);
+    const theme = canvasThemes[rawTheme as keyof typeof canvasThemes] ?? canvasThemes.dark;
+    const { t } = useTranslation();
     const containerRef = useRef<HTMLDivElement | null>(null);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const editorRef = useRef<HTMLDivElement | null>(null);
+    const readOnly = Boolean(props.disabled || props.readOnly);
+    const selectionPendingRef = useRef<number | null>(null);
+    const mentionSessionRef = useRef(0);
+    const latestEditorStateRef = useRef({ value, readOnly });
+    latestEditorStateRef.current = { value, readOnly };
+    useEffect(
+        () => () => {
+            mentionSessionRef.current += 1;
+            latestEditorStateRef.current = { value: "", readOnly: true };
+        },
+        [],
+    );
     const composingRef = useRef(false);
+    const compositionBaseRef = useRef("");
+    const [compositionValue, setCompositionValue] = useState<string | null>(null);
+    const plainSelectionRef = useRef<{ value: string; start: number; end: number } | null>(null);
+    const lastSelectionRef = useRef<{ value: string; start: number; end: number } | null>(null);
     const pendingSelectionRef = useRef<number | null>(null);
+    const pendingScrollTopRef = useRef<number | null>(null);
     const lastRenderedValueRef = useRef("");
-    const [mention, setMention] = useState<MentionState | null>(null);
-    const [activeIndex, setActiveIndex] = useState(0);
-    const candidates = useMemo(() => {
-        if (!mention) return [];
-        const query = mention.query.trim().toLowerCase();
-        const activeItems = references.filter((item) => item.active);
-        if (!query) return activeItems;
-        return activeItems.filter((item) => `${item.label} ${item.title} ${item.kind} ${item.text || ""}`.toLowerCase().includes(query));
-    }, [mention, references]);
-    const activeReferences = useMemo(() => (highlightLabels ? references.filter((item) => item.active) : []), [highlightLabels, references]);
+    const [mention, setMentionState] = useState<MentionState | null>(null);
+    const setMention = (next: MentionState | null) => {
+        mentionSessionRef.current += 1;
+        setMentionState(next);
+    };
+    const mentionKeyboardRef = useRef<MentionMenuKeyboard | null>(null);
+    const [autoLinkCursor, setAutoLinkCursor] = useState<number | null>(null);
+    const autoLinkSuggestionRef = useRef<HTMLButtonElement | null>(null);
+    const [autoLinkPosition, setAutoLinkPosition] = useState<{ left: number; top: number } | null>(null);
+    const [nativeDropReferenceId, setNativeDropReferenceId] = useState<string | null>(null);
+    const [previewReference, setPreviewReference] = useState<CanvasResourceReference | null>(null);
+    const canvasReferences = useResolvedCanvasResourceReferences(references, { resolvePreviews: highlightLabels });
+    const disallowedReferenceTypes = useMemo(() => (referenceTargetType ? getDisallowedCanvasReferenceTypes(referenceTargetType) : []), [referenceTargetType]);
+    const rawAssetReferences = useMemo(() => (includeAssetLibrary ? buildAssetMentionReferences(assets).filter((item) => isCanvasReferenceTypeAllowed(disallowedReferenceTypes, item.kind)) : []), [assets, disallowedReferenceTypes, includeAssetLibrary]);
+    const assetReferences = useResolvedCanvasResourceReferences(rawAssetReferences, { resolvePreviews: highlightLabels });
+    const activeCanvasReferences = useMemo(() => canvasReferences.filter((item) => item.active), [canvasReferences]);
+    // 工具标签只能经九宫格等面板入口插入，@ 引用菜单不再重复展示。
+    const mentionCanvasReferences = useMemo(() => canvasReferences.filter((item) => item.kind !== "tool" && isCanvasReferenceTypeAllowed(disallowedReferenceTypes, item.kind)), [canvasReferences, disallowedReferenceTypes]);
+    const activeMentionCanvasReferences = useMemo(() => mentionCanvasReferences.filter((item) => item.active), [mentionCanvasReferences]);
+    const menuCanvasReferences = onSelectReference ? mentionCanvasReferences : activeMentionCanvasReferences;
+    const availableReferences = useMemo(() => [...menuCanvasReferences, ...assetReferences], [assetReferences, menuCanvasReferences]);
+    // 只在有查询词时使用；空查询时菜单按连线节点、技能和素材库分类分组展示。
+    const mentionQuery = mention?.query.trim().toLowerCase() || "";
+    const filteredReferences = useMemo(
+        () => (mentionQuery ? availableReferences.filter((item) => `${item.label} ${item.displayLabel || ""} ${item.title} ${item.kind} ${item.assetKindLabel || ""} ${item.category || ""} ${item.text || ""}`.toLowerCase().includes(mentionQuery)) : []),
+        [availableReferences, mentionQuery],
+    );
+    const activeReferences = useMemo(() => {
+        if (!highlightLabels) return [];
+        return [...activeCanvasReferences, ...assetReferences.filter((item) => value.includes(canvasResourceMentionToken(item)))];
+    }, [activeCanvasReferences, assetReferences, highlightLabels, value]);
     const useRichEditor = Boolean(activeReferences.length);
-    const reportContentSize = useCallback((element: HTMLElement | null) => {
-        if (!element || !onContentSizeChange) return;
-        const previousHeight = element.style.height;
-        element.style.height = "0px";
-        const height = element.scrollHeight;
-        element.style.height = previousHeight;
-        onContentSizeChange(height);
-    }, [onContentSizeChange]);
+    const showRichPlaceholder = useRichEditor && compositionValue === null && splitMentionText(value, activeReferences).every((part) => part.type === "mention" || !part.text.trim());
+    useLayoutEffect(() => {
+        const container = containerRef.current;
+        if (container) return observeCanvasEditorWheelZoom(container);
+    }, [useRichEditor]);
+    const hoverPreview = useMentionHoverPreview(activeReferences);
+    const autoLinkMatch = useMemo<CanvasResourceAutoLinkMatch | null>(
+        () => (autoLinkEnabled && autoLinkCursor !== null ? findCanvasResourceAutoLinkMatch(value, autoLinkCursor, activeCanvasReferences) : null),
+        [activeCanvasReferences, autoLinkCursor, autoLinkEnabled, value],
+    );
+    const reportContentSize = useCallback(
+        (element: HTMLElement | null) => {
+            if (!element || !onContentSizeChange) return;
+            const previous = { height: element.style.height, minHeight: element.style.minHeight, maxHeight: element.style.maxHeight, overflow: element.style.overflow };
+            element.style.height = "1px";
+            element.style.minHeight = "0";
+            element.style.maxHeight = "none";
+            element.style.overflow = "hidden";
+            const height = Math.ceil(element.scrollHeight);
+            element.style.height = previous.height;
+            element.style.minHeight = previous.minHeight;
+            element.style.maxHeight = previous.maxHeight;
+            element.style.overflow = previous.overflow;
+            onContentSizeChange(height);
+        },
+        [onContentSizeChange],
+    );
+
+    useLayoutEffect(() => {
+        if (!useRichEditor) pendingScrollTopRef.current = null;
+    }, [useRichEditor, value]);
 
     useLayoutEffect(() => {
         if (!useRichEditor) return;
@@ -77,94 +217,276 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
         const currentValue = serializeEditableValue(editor);
         if (currentValue === value && lastRenderedValueRef.current === value) {
             pendingSelectionRef.current = null;
+            // 文本没变也要核对胶囊：引用晚到、换了指向或刚输完 @图片1 时，DOM 里的文字/胶囊已经过期。
+            const selection = isFocused ? getEditableSelection(editor) : null;
+            const staleParts = staleEditableMentionParts(editor, value, activeReferences, selection && selection.start === selection.end ? selection.start : null);
+            if (staleParts) redrawEditableParts(editor, staleParts, selection);
+            else syncInlineMentionPreviews(editor, activeReferences);
+            if (staleParts) reportContentSize(editor);
             return;
         }
-        const selection = pendingSelectionRef.current ?? (isFocused ? getEditableSelection(editor)?.start ?? null : null);
+        const currentSelection = isFocused ? (getEditableSelection(editor)?.start ?? null) : null;
+        const selection = pendingSelectionRef.current ?? (currentSelection === null ? null : mapCanvasTextOffset(currentValue, value, currentSelection));
+        const scrollTop = pendingScrollTopRef.current;
         renderEditableContent(editor, value, activeReferences);
         lastRenderedValueRef.current = value;
         if (isFocused && selection !== null) setEditableSelection(editor, selection);
         pendingSelectionRef.current = null;
         reportContentSize(editor);
+        if (scrollTop !== null) editor.scrollTop = scrollTop;
+        pendingScrollTopRef.current = null;
     }, [activeReferences, reportContentSize, useRichEditor, value]);
+
+    useLayoutEffect(() => {
+        const editor = textareaRef.current,
+            selection = plainSelectionRef.current;
+        if (useRichEditor || composingRef.current || !editor || !selection || document.activeElement !== editor) return;
+        const start = mapCanvasTextOffset(selection.value, value, selection.start),
+            end = mapCanvasTextOffset(selection.value, value, selection.end);
+        editor.setSelectionRange(start, end);
+        plainSelectionRef.current = { value, start, end };
+    }, [useRichEditor, value]);
+
+    useLayoutEffect(() => {
+        const anchor = useRichEditor ? editorRef.current : textareaRef.current;
+        const suggestion = autoLinkSuggestionRef.current;
+        if (!autoLinkMatch || !anchor || !suggestion) {
+            setAutoLinkPosition(null);
+            return;
+        }
+        const updatePosition = () => {
+            const caret = mentionCaretRect(anchor, autoLinkMatch.end);
+            const bounds = suggestion.getBoundingClientRect();
+            setAutoLinkPosition({
+                left: clamp(caret.right + 8, 12, window.innerWidth - bounds.width - 12),
+                top: clamp(caret.bottom + 4, 12, window.innerHeight - bounds.height - 12),
+            });
+        };
+        updatePosition();
+        const observer = new ResizeObserver(updatePosition);
+        observer.observe(anchor);
+        observer.observe(suggestion);
+        const stopMovingAnchor = observeMovablePopupAnchor(anchor, updatePosition);
+        window.addEventListener("resize", updatePosition);
+        window.addEventListener("scroll", updatePosition, true);
+        return () => {
+            observer.disconnect();
+            stopMovingAnchor();
+            window.removeEventListener("resize", updatePosition);
+            window.removeEventListener("scroll", updatePosition, true);
+        };
+    }, [autoLinkMatch, useRichEditor, value]);
+
+    useLayoutEffect(() => {
+        const editor = editorRef.current;
+        if (!editor) return;
+        const dropReferenceId = nativeDropReferenceId || activeDropReferenceId || "";
+        editor.querySelectorAll<HTMLElement>("[data-mention-reference-id]").forEach((chip) => {
+            chip.classList.toggle("is-replace-target", Boolean(dropReferenceId) && chip.dataset.mentionReferenceId === dropReferenceId);
+        });
+    }, [activeDropReferenceId, nativeDropReferenceId, useRichEditor, value]);
 
     useLayoutEffect(() => {
         const element = useRichEditor ? editorRef.current : textareaRef.current;
         const container = containerRef.current;
         if (!element || !container || !onContentSizeChange) return;
         reportContentSize(element);
-        const observer = new ResizeObserver(() => reportContentSize(element));
+        let width = container.clientWidth;
+        const observer = new ResizeObserver(() => {
+            const nextWidth = container.clientWidth;
+            if (nextWidth === width) return;
+            width = nextWidth;
+            reportContentSize(element);
+        });
         observer.observe(container);
         return () => observer.disconnect();
-    }, [onContentSizeChange, reportContentSize, useRichEditor]);
+    }, [onContentSizeChange, reportContentSize, style?.fontSize, style?.lineHeight, useRichEditor, value]);
 
     const focusEditor = (selectionStart?: number) => {
         requestAnimationFrame(() => {
-            if (useRichEditor) {
-                const editor = editorRef.current;
-                if (!editor) return;
-                editor.focus();
+            const editor = editorRef.current;
+            if (editor) {
+                const scrollTop = editor.scrollTop;
+                editor.focus({ preventScroll: true });
                 if (typeof selectionStart === "number") setEditableSelection(editor, selectionStart);
+                editor.scrollTop = scrollTop;
                 return;
             }
-            textareaRef.current?.focus();
-            if (typeof selectionStart === "number") textareaRef.current?.setSelectionRange(selectionStart, selectionStart);
+            const textarea = textareaRef.current;
+            if (!textarea) return;
+            const scrollTop = textarea.scrollTop;
+            textarea.focus({ preventScroll: true });
+            if (typeof selectionStart === "number") textarea.setSelectionRange(selectionStart, selectionStart);
+            textarea.scrollTop = scrollTop;
         });
     };
 
     const updateValue = (next: string, selectionStart?: number) => {
+        if (readOnly || onChange(next) === false) return false;
         if (typeof selectionStart === "number") pendingSelectionRef.current = selectionStart;
-        onChange(next);
+        const editor = editorRef.current ?? textareaRef.current;
+        pendingScrollTopRef.current = editor?.scrollTop ?? null;
         if (typeof selectionStart === "number") focusEditor(selectionStart);
+        return true;
     };
 
-    const closeMention = () => {
-        setMention(null);
-        setActiveIndex(0);
+    const currentEditorRange = () => {
+        const editor = editorRef.current;
+        const textarea = textareaRef.current;
+        const currentValue = editor ? serializeEditableValue(editor) : (textarea?.value ?? value);
+        const liveSelection = editor ? getEditableSelection(editor) : textarea ? { start: textarea.selectionStart, end: textarea.selectionEnd } : null;
+        const remembered = lastSelectionRef.current || plainSelectionRef.current;
+        const selection =
+            liveSelection ||
+            (remembered ? { start: mapCanvasTextOffset(remembered.value, currentValue, remembered.start), end: mapCanvasTextOffset(remembered.value, currentValue, remembered.end) } : { start: currentValue.length, end: currentValue.length });
+        return { currentValue, selection };
+    };
+
+    const insertTextAtSelection = (text: string) => {
+        if (readOnly) return false;
+        const { currentValue, selection } = currentEditorRange();
+        const result = insertPromptReferenceAtSelection(currentValue, selection, text);
+        if (!updateValue(result.value, result.selection.start)) return false;
+        lastSelectionRef.current = { value: result.value, ...result.selection };
+        syncMention(result.value, result.selection.start);
+        return true;
+    };
+
+    useLayoutEffect(() => {
+        if (!actionsRef) return;
+        const actions = {
+            insertTextAtSelection,
+            openReferencePicker() {
+                if (readOnly) return;
+                const { selection } = currentEditorRange();
+                (editorRef.current ?? textareaRef.current)?.focus({ preventScroll: true });
+                setMention({ ...selection, query: "", fromShelf: true });
+            },
+        };
+        actionsRef.current = actions;
+        return () => {
+            if (actionsRef.current === actions) actionsRef.current = null;
+        };
+    });
+
+    const closeMention = () => setMention(null);
+
+    // 菜单打开时方向键、Enter/Tab、Esc 先交给菜单，按它当前显示的候选处理；输入法组字期间不拦截。
+    // 菜单处理过的按键不再冒泡：弹窗在 window 上监听 Esc，放大编辑里返回上一层或关菜单时不能把弹窗一起关掉。
+    const handleMentionKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+        if (!mention || event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229) return false;
+        if (!mentionKeyboardRef.current?.handleKeyDown(event)) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
     };
 
     const syncMention = (nextValue: string, cursor: number) => {
+        if (readOnly) return;
+        setAutoLinkCursor(cursor);
         const prefix = nextValue.slice(0, cursor);
-        const match = /(^|\s)@([^\s@]*)$/.exec(prefix);
-        if (!match || !references.some((item) => item.active)) {
+        const match = /@([^\s@,.;:!?，。；：！？、)\]}】）]*)$/.exec(prefix);
+        if (!match) {
             closeMention();
             return;
         }
-        const nextMention = { start: cursor - match[2].length - 1, query: match[2] };
-        const isSameMention = mention?.start === nextMention.start && mention.query === nextMention.query;
-        if (!isSameMention) {
-            setMention(nextMention);
-            setActiveIndex(0);
-        }
+        const nextMention = { start: match.index, end: cursor, query: match[1] };
+        const isSameMention = mention?.start === nextMention.start && mention.end === nextMention.end && mention.query === nextMention.query;
+        if (!isSameMention) setMention(nextMention);
     };
 
-    const insertReference = (reference: CanvasResourceReference) => {
-        if (!mention) return;
-        const selection = useRichEditor ? getEditableSelection(editorRef.current) : null;
-        const end = selection?.end ?? textareaRef.current?.selectionStart ?? value.length;
-        const insertText = `@${reference.label} `;
-        const next = `${value.slice(0, mention.start)}${insertText}${value.slice(end)}`;
+    const insertReference = async (reference: CanvasResourceReference) => {
+        const session = mentionSessionRef.current;
+        if (readOnly || !mention || selectionPendingRef.current === session) return;
+        const isCurrent = () => mentionSessionRef.current === session && !latestEditorStateRef.current.readOnly && latestEditorStateRef.current.value === value;
+        let selected: CanvasResourceReference | undefined;
+        selectionPendingRef.current = session;
+        try {
+            const result = onSelectReference ? onSelectReference(reference, isCurrent) : reference;
+            selected = result instanceof Promise ? await result : result;
+        } finally {
+            if (selectionPendingRef.current === session) selectionPendingRef.current = null;
+        }
+        // 关闭、重开或切换引用位置都会结束旧菜单会话，旧请求不能写回或抢回焦点。
+        if (!isCurrent()) return;
+        if (!selected) return;
+        if (mention.fromShelf) {
+            const result = insertPromptReferenceAtSelection(value, mention, canvasResourceMentionToken(selected));
+            closeMention();
+            updateValue(result.value, result.selection.start);
+            return;
+        }
+        const insertText = `${canvasResourceMentionToken(selected)} `;
+        const next = `${value.slice(0, mention.start)}${insertText}${value.slice(mention.end)}`;
         closeMention();
         updateValue(next, mention.start + insertText.length);
     };
 
-    const replaceEditableSelection = (insertText: string) => {
+    const replaceEditableSelection = (rawInsertText: string) => {
         const currentValue = editorRef.current ? serializeEditableValue(editorRef.current) : value;
-        const selection = getEditableSelection(editorRef.current) || { start: currentValue.length, end: currentValue.length };
+        const textarea = textareaRef.current;
+        const selection = getEditableSelection(editorRef.current) || (textarea ? { start: textarea.selectionStart, end: textarea.selectionEnd } : null) || { start: currentValue.length, end: currentValue.length };
+        // 紧贴胶囊粘贴时与键入一致：会和令牌粘连的内容前补空格，胶囊不变回文字。
+        const chipToken = editorRef.current && rawInsertText ? editableMentionTokenEndingAt(editorRef.current, selection.start) : null;
+        const insertText = chipToken && !hasMentionTokenBoundary(chipToken, rawInsertText, 0) ? ` ${rawInsertText}` : rawInsertText;
         const next = `${currentValue.slice(0, selection.start)}${insertText}${currentValue.slice(selection.end)}`;
         const cursor = selection.start + insertText.length;
-        updateValue(next, cursor);
+        if (!updateValue(next, cursor)) return;
         syncMention(next, cursor);
     };
 
+    const insertAutoLink = (match: CanvasResourceAutoLinkMatch) => {
+        const currentValue = editorRef.current ? serializeEditableValue(editorRef.current) : value;
+        const insertText = `${canvasResourceMentionToken(match.reference)} `;
+        const next = `${currentValue.slice(0, match.start)}${insertText}${currentValue.slice(match.end)}`;
+        updateValue(next, match.start + insertText.length);
+        setAutoLinkCursor(match.start + insertText.length);
+    };
+
+    const autoLinkSuggestion =
+        !readOnly && autoLinkMatch
+            ? createPortal(
+                  <button
+                      ref={autoLinkSuggestionRef}
+                      type="button"
+                      data-canvas-no-zoom
+                      className="fixed z-[var(--z-tooltip)] inline-flex max-w-[min(360px,calc(100vw-24px))] items-center gap-2 rounded-md border border-current/15 px-2 py-1 text-[var(--fs-micro)] shadow-sm"
+                      style={{ ...autoLinkPosition, visibility: autoLinkPosition ? "visible" : "hidden", background: theme.node.panel, color: theme.node.text }}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onMouseDown={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                      }}
+                      onClick={(event) => {
+                          event.stopPropagation();
+                          insertAutoLink(autoLinkMatch);
+                      }}
+                      aria-label={t("canvasB.mention.autoLinkLabel", { label: autoLinkMatch.reference.label })}
+                  >
+                      <span className="truncate">{t("canvasB.mention.autoLinkText", { query: autoLinkMatch.query, label: autoLinkMatch.reference.label })}</span>
+                      <kbd className="shrink-0 rounded border border-current/20 px-1 font-mono text-[var(--fs-micro)]">Tab</kbd>
+                  </button>,
+                  document.body,
+              )
+            : null;
+
     const syncEditableValue = () => {
-        if (composingRef.current) return;
+        if (readOnly || composingRef.current) return;
         const editor = editorRef.current;
         if (!editor) return;
+        repairEditableMentionBoundaries(editor);
         const next = serializeEditableValue(editor);
         const cursor = getEditableSelection(editor)?.start ?? next.length;
+        const selection = getEditableSelection(editor);
+        if (selection) lastSelectionRef.current = { value: next, start: selection.start, end: selection.end };
+        if (onChange(next) === false) {
+            renderEditableContent(editor, value, activeReferences);
+            lastRenderedValueRef.current = value;
+            setEditableSelection(editor, Math.min(cursor, value.length));
+            return;
+        }
         pendingSelectionRef.current = cursor;
         lastRenderedValueRef.current = next;
-        onChange(next);
         syncMention(next, cursor);
         reportContentSize(editor);
     };
@@ -172,44 +494,96 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
     const syncEditableMentionFromSelection = () => {
         const editor = editorRef.current;
         if (!editor) return;
-        const cursor = getEditableSelection(editor)?.start;
-        if (typeof cursor === "number") syncMention(serializeEditableValue(editor), cursor);
+        const selection = getEditableSelection(editor);
+        if (!selection) {
+            setAutoLinkCursor(null);
+            return;
+        }
+        lastSelectionRef.current = { value: serializeEditableValue(editor), start: selection.start, end: selection.end };
+        if (selection.start !== selection.end) {
+            setAutoLinkCursor(null);
+            return;
+        }
+        syncMention(serializeEditableValue(editor), selection.start);
     };
+
+    const referenceForDropTarget = (target: EventTarget | null) => {
+        const element = target instanceof Element ? target.closest<HTMLElement>("[data-mention-reference-id]") : null;
+        const referenceId = element?.dataset.mentionReferenceId;
+        return referenceId ? activeReferences.find((reference) => reference.id === referenceId) : undefined;
+    };
+
+    const imageFilesFromTransfer = (event: DragEvent<HTMLDivElement>) => Array.from(event.dataTransfer.files).filter((file) => file.type.startsWith("image/"));
 
     const mergedStyle = {
         ...(style || {}),
         caretColor: style?.color || theme.node.text,
     } as CSSProperties;
     const menuAnchor = useRichEditor ? editorRef.current : textareaRef.current;
-    const menu = mention && candidates.length && menuAnchor ? <MentionMenu anchor={menuAnchor} references={candidates} activeIndex={Math.min(activeIndex, candidates.length - 1)} theme={theme} onSelect={insertReference} /> : null;
+    const menu =
+        !readOnly && mention && (mention.fromShelf || availableReferences.length > 0) && menuAnchor ? (
+            <MentionMenu
+                // 换到另一个 @ 时重置分类和高亮。
+                key={mention.start}
+                anchor={menuAnchor}
+                connectedReferences={menuCanvasReferences}
+                assetReferences={assetReferences}
+                filteredReferences={filteredReferences}
+                query={mention.query}
+                cursorOffset={mention.end}
+                preferredWidth={mentionMenuWidth}
+                keyboardRef={mentionKeyboardRef}
+                onQueryChange={(query) => {
+                    if (mention) setMention({ ...mention, query });
+                }}
+                onClose={closeMention}
+                onSelect={insertReference}
+                labels={mentionMenuLabels}
+            />
+        ) : null;
 
     if (useRichEditor) {
         return (
             <div ref={containerRef} data-canvas-no-zoom className={`relative w-full min-h-0 overflow-hidden ${containerClassName || "h-full"}`}>
-                {!value && props.placeholder ? (
-                    <div aria-hidden className={`${className || ""} pointer-events-none absolute inset-0 z-0`} style={{ ...style, color: style?.color || theme.node.text, opacity: 0.4 }}>
-                        {props.placeholder}
-                    </div>
-                ) : null}
                 <div
                     ref={editorRef}
                     role="textbox"
                     aria-multiline="true"
                     aria-label={props["aria-label"]}
+                    aria-placeholder={props.placeholder}
+                    data-placeholder={showRichPlaceholder ? props.placeholder : undefined}
                     aria-disabled={props.disabled}
+                    aria-readonly={readOnly}
                     contentEditable={!props.disabled && !props.readOnly}
                     suppressContentEditableWarning
                     spellCheck={props.spellCheck}
                     tabIndex={props.tabIndex}
-                    className={`${className || ""} relative z-10 cursor-text select-text whitespace-pre-wrap break-words`}
-                    style={{ ...mergedStyle, color: style?.color || theme.node.text }}
+                    className={`${className || ""} relative z-10 cursor-text select-text whitespace-pre-wrap break-words after:pointer-events-none after:select-none after:opacity-40 after:content-[attr(data-placeholder)]`}
+                    style={{
+                        ...mergedStyle,
+                        color: style?.color || theme.node.text,
+                        height: "100%",
+                        minHeight: 0,
+                        maxHeight: "100%",
+                        overflowY: "auto",
+                        overflowX: "hidden",
+                    }}
                     onInput={syncEditableValue}
                     onCompositionStart={(event) => {
                         composingRef.current = true;
+                        compositionBaseRef.current = serializeEditableValue(event.currentTarget);
+                        setCompositionValue("");
                         props.onCompositionStart?.(event as unknown as React.CompositionEvent<HTMLTextAreaElement>);
                     }}
                     onCompositionEnd={(event) => {
+                        repairEditableMentionBoundaries(event.currentTarget);
+                        const local = serializeEditableValue(event.currentTarget);
+                        const cursor = getEditableSelection(event.currentTarget)?.start ?? local.length;
+                        const merged = mergeCanvasText(compositionBaseRef.current, value, local);
                         composingRef.current = false;
+                        setCompositionValue(null);
+                        renderEditableContent(event.currentTarget, merged, activeReferences);
+                        setEditableSelection(event.currentTarget, mapCanvasTextOffset(local, merged, cursor));
                         syncEditableValue();
                         props.onCompositionEnd?.(event as unknown as React.CompositionEvent<HTMLTextAreaElement>);
                     }}
@@ -217,33 +591,70 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
                         event.preventDefault();
                         replaceEditableSelection(event.clipboardData.getData("text/plain"));
                     }}
-                    onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
-                        if (mention && candidates.length) {
-                            if (event.key === "ArrowDown") {
-                                event.preventDefault();
-                                setActiveIndex((index) => (index + 1) % candidates.length);
-                                return;
-                            }
-                            if (event.key === "ArrowUp") {
-                                event.preventDefault();
-                                setActiveIndex((index) => (index - 1 + candidates.length) % candidates.length);
-                                return;
-                            }
-                            if (event.key === "Enter" || event.key === "Tab") {
-                                event.preventDefault();
-                                insertReference(candidates[Math.min(activeIndex, candidates.length - 1)]);
-                                return;
-                            }
-                            if (event.key === "Escape") {
-                                event.preventDefault();
-                                closeMention();
-                                return;
-                            }
+                    onCopy={(event: ClipboardEvent<HTMLDivElement>) => {
+                        const text = serializeEditableSelection(event.currentTarget);
+                        if (text === null) return;
+                        event.preventDefault();
+                        event.clipboardData.setData("text/plain", text);
+                    }}
+                    onCut={(event: ClipboardEvent<HTMLDivElement>) => {
+                        const text = serializeEditableSelection(event.currentTarget);
+                        if (text === null) return;
+                        event.preventDefault();
+                        event.clipboardData.setData("text/plain", text);
+                        if (!readOnly) replaceEditableSelection("");
+                    }}
+                    onDragOver={(event: DragEvent<HTMLDivElement>) => {
+                        const reference = referenceForDropTarget(event.target);
+                        const hasImageFile =
+                            Array.from(event.dataTransfer.items).some((item) => item.kind === "file" && (!item.type || item.type.startsWith("image/"))) || Array.from(event.dataTransfer.files).some((file) => file.type.startsWith("image/"));
+                        if (!onReferenceFilesDrop || reference?.kind !== "image" || !hasImageFile) {
+                            setNativeDropReferenceId(null);
+                            props.onDragOver?.(event as unknown as React.DragEvent<HTMLTextAreaElement>);
+                            return;
                         }
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = "copy";
+                        setNativeDropReferenceId(reference.id);
+                        props.onDragOver?.(event as unknown as React.DragEvent<HTMLTextAreaElement>);
+                    }}
+                    onDragLeave={(event: DragEvent<HTMLDivElement>) => {
+                        const bounds = event.currentTarget.getBoundingClientRect();
+                        if (event.clientX <= bounds.left || event.clientX >= bounds.right || event.clientY <= bounds.top || event.clientY >= bounds.bottom) setNativeDropReferenceId(null);
+                        props.onDragLeave?.(event as unknown as React.DragEvent<HTMLTextAreaElement>);
+                    }}
+                    onDrop={(event: DragEvent<HTMLDivElement>) => {
+                        if (readOnly) {
+                            event.preventDefault();
+                            return;
+                        }
+                        const reference = referenceForDropTarget(event.target);
+                        const files = imageFilesFromTransfer(event);
+                        setNativeDropReferenceId(null);
+                        if (onReferenceFilesDrop && reference?.kind === "image" && files.length) {
+                            event.preventDefault();
+                            onReferenceFilesDrop(reference, files);
+                        }
+                        props.onDrop?.(event as unknown as React.DragEvent<HTMLTextAreaElement>);
+                    }}
+                    onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+                        hoverPreview.dismiss();
+                        if (readOnly) {
+                            onKeyDown?.(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>);
+                            return;
+                        }
+                        if (event.key === "Enter" && (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229)) return;
+                        if (autoLinkMatch && event.key === "Tab" && !event.shiftKey && !event.nativeEvent.isComposing && !composingRef.current) {
+                            event.preventDefault();
+                            insertAutoLink(autoLinkMatch);
+                            return;
+                        }
+                        if (handleMentionKeyDown(event)) return;
                         if (event.key === "Enter") {
                             event.preventDefault();
-                            if (onSubmit && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-                                onSubmit();
+                            const shouldSubmit = shouldSubmitOnEnter(event, sendOnEnter);
+                            if (onSubmit && shouldSubmit) {
+                                onSubmit({ modifier: event.ctrlKey || event.metaKey });
                                 return;
                             }
                             replaceEditableSelection("\n");
@@ -256,10 +667,30 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
                         props.onKeyUp?.(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>);
                     }}
                     onMouseDown={(event) => props.onMouseDown?.(event as unknown as React.MouseEvent<HTMLTextAreaElement>)}
-                    onPointerDown={(event) => props.onPointerDown?.(event as unknown as React.PointerEvent<HTMLTextAreaElement>)}
+                    onPointerDown={(event) => {
+                        hoverPreview.dismiss();
+                        props.onPointerDown?.(event as unknown as React.PointerEvent<HTMLTextAreaElement>);
+                    }}
+                    onPointerOver={hoverPreview.onPointerOver}
+                    onPointerOut={hoverPreview.onPointerOut}
+                    onDoubleClick={(event) => {
+                        hoverPreview.dismiss();
+                        const chip = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mention-reference-id]") : null;
+                        const reference = chip ? availableReferences.find((item) => item.id === chip.dataset.mentionReferenceId) : undefined;
+                        if (!reference || !referencePreviewUrl(reference)) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setPreviewReference(reference);
+                    }}
                     onPointerUp={(event) => {
+                        const selection = getEditableSelection(editorRef.current);
+                        if (selection) lastSelectionRef.current = { value: serializeEditableValue(editorRef.current!), start: selection.start, end: selection.end };
                         syncEditableMentionFromSelection();
                         props.onPointerUp?.(event as unknown as React.PointerEvent<HTMLTextAreaElement>);
+                    }}
+                    onClick={() => {
+                        const selection = getEditableSelection(editorRef.current);
+                        if (selection) lastSelectionRef.current = { value: serializeEditableValue(editorRef.current!), start: selection.start, end: selection.end };
                     }}
                     onSelect={(event) => props.onSelect?.(event as unknown as React.SyntheticEvent<HTMLTextAreaElement>)}
                     onWheel={(event) => {
@@ -269,12 +700,19 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
                     onScroll={(event) => props.onScroll?.(event as unknown as React.UIEvent<HTMLTextAreaElement>)}
                     onFocus={(event) => props.onFocus?.(event as unknown as React.FocusEvent<HTMLTextAreaElement>)}
                     onBlur={(event) => {
-                        window.setTimeout(closeMention, 120);
+                        setAutoLinkCursor(null);
+                        if (event.relatedTarget instanceof Element && event.relatedTarget.closest("[data-canvas-resource-mention-menu]")) return;
+                        window.setTimeout(() => {
+                            if (document.activeElement?.closest("[data-canvas-resource-mention-menu]")) return;
+                            closeMention();
+                        }, 120);
                         props.onBlur?.(event as unknown as React.FocusEvent<HTMLTextAreaElement>);
                     }}
-                >
-                </div>
+                ></div>
+                {autoLinkSuggestion}
                 {menu}
+                {hoverPreview.target && !previewReference ? <MentionHoverPreview target={hoverPreview.target} /> : null}
+                {previewReference ? <InlineReferencePreview reference={previewReference} onClose={() => setPreviewReference(null)} /> : null}
             </div>
         );
     }
@@ -288,41 +726,70 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
                     if (typeof forwardedRef === "function") forwardedRef(node);
                     else if (forwardedRef) forwardedRef.current = node;
                 }}
-                value={value}
+                value={compositionValue ?? value}
                 className={`${className || ""} relative z-10`}
-                style={mergedStyle}
+                style={{ ...mergedStyle, height: "100%", minHeight: 0, maxHeight: "100%", overflowY: "auto", overflowX: "hidden" }}
                 onChange={(event) => {
+                    if (readOnly) return;
                     const next = event.target.value;
-                    onChange(next);
+                    const selection = { start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd };
+                    plainSelectionRef.current = { value: next, ...selection };
+                    lastSelectionRef.current = { value: next, ...selection };
+                    if (composingRef.current) {
+                        setCompositionValue(next);
+                        return;
+                    }
+                    if (onChange(next) === false) {
+                        event.currentTarget.value = value;
+                        return;
+                    }
                     syncMention(next, event.target.selectionStart);
                     reportContentSize(event.currentTarget);
                 }}
+                onCompositionStart={(event) => {
+                    composingRef.current = true;
+                    compositionBaseRef.current = event.currentTarget.value;
+                    setCompositionValue(event.currentTarget.value);
+                    props.onCompositionStart?.(event);
+                }}
+                onCompositionEnd={(event) => {
+                    const local = event.currentTarget.value;
+                    const merged = mergeCanvasText(compositionBaseRef.current, value, local);
+                    const cursor = mapCanvasTextOffset(local, merged, event.currentTarget.selectionStart);
+                    composingRef.current = false;
+                    setCompositionValue(null);
+                    event.currentTarget.value = merged;
+                    event.currentTarget.setSelectionRange(cursor, cursor);
+                    plainSelectionRef.current = { value: merged, start: cursor, end: cursor };
+                    lastSelectionRef.current = { value: merged, start: cursor, end: cursor };
+                    if (onChange(merged) === false) event.currentTarget.value = value;
+                    syncMention(merged, cursor);
+                    props.onCompositionEnd?.(event);
+                }}
+                onSelect={(event) => {
+                    const textarea = event.currentTarget;
+                    const selection = { start: textarea.selectionStart, end: textarea.selectionEnd };
+                    plainSelectionRef.current = { value: textarea.value, ...selection };
+                    lastSelectionRef.current = { value: textarea.value, ...selection };
+                    setAutoLinkCursor(textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null);
+                    props.onSelect?.(event);
+                }}
                 onKeyDown={(event) => {
-                    if (mention && candidates.length) {
-                        if (event.key === "ArrowDown") {
-                            event.preventDefault();
-                            setActiveIndex((index) => (index + 1) % candidates.length);
-                            return;
-                        }
-                        if (event.key === "ArrowUp") {
-                            event.preventDefault();
-                            setActiveIndex((index) => (index - 1 + candidates.length) % candidates.length);
-                            return;
-                        }
-                        if (event.key === "Enter") {
-                            event.preventDefault();
-                            insertReference(candidates[Math.min(activeIndex, candidates.length - 1)]);
-                            return;
-                        }
-                        if (event.key === "Escape") {
-                            event.preventDefault();
-                            closeMention();
-                            return;
-                        }
+                    if (readOnly) {
+                        onKeyDown?.(event);
+                        return;
                     }
-                    if (event.key === "Enter" && onSubmit && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+                    if (event.key === "Enter" && (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229)) return;
+                    if (autoLinkMatch && event.key === "Tab" && !event.shiftKey && !event.nativeEvent.isComposing && !composingRef.current) {
                         event.preventDefault();
-                        onSubmit();
+                        insertAutoLink(autoLinkMatch);
+                        return;
+                    }
+                    if (handleMentionKeyDown(event)) return;
+                    const shouldSubmit = shouldSubmitOnEnter(event, sendOnEnter);
+                    if (shouldSubmit && onSubmit) {
+                        event.preventDefault();
+                        onSubmit({ modifier: event.ctrlKey || event.metaKey });
                         return;
                     }
                     onKeyDown?.(event);
@@ -331,7 +798,7 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
                     event.stopPropagation();
                     const textarea = event.currentTarget;
                     const deltaY = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * textarea.clientHeight : event.deltaY;
-                    if (deltaY) {
+                    if (!event.defaultPrevented && !event.ctrlKey && !event.metaKey && deltaY) {
                         const previousTop = textarea.scrollTop;
                         textarea.scrollTop += deltaY;
                         if (textarea.scrollTop !== previousTop) event.preventDefault();
@@ -339,260 +806,17 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
                     props.onWheel?.(event);
                 }}
                 onBlur={(event) => {
-                    window.setTimeout(closeMention, 120);
+                    setAutoLinkCursor(null);
+                    if (event.relatedTarget instanceof Element && event.relatedTarget.closest("[data-canvas-resource-mention-menu]")) return;
+                    window.setTimeout(() => {
+                        if (document.activeElement?.closest("[data-canvas-resource-mention-menu]")) return;
+                        closeMention();
+                    }, 120);
                     props.onBlur?.(event);
                 }}
             />
+            {autoLinkSuggestion}
             {menu}
         </div>
     );
 });
-
-function createInlineMentionChip(reference: CanvasResourceReference, token: string) {
-    const chip = document.createElement("span");
-    chip.contentEditable = "false";
-    chip.dataset.mentionToken = token;
-    chip.className = "mx-[0.06em] inline-flex h-[1.55em] translate-y-[0.18em] select-none items-center gap-[0.18em] rounded-[0.38em] bg-black/[0.06] px-[0.22em] text-[0.92em] font-medium leading-none text-current align-baseline dark:bg-white/[0.1]";
-
-    const at = document.createElement("span");
-    at.className = "shrink-0 opacity-90";
-    at.textContent = "@";
-    chip.appendChild(at);
-
-    chip.appendChild(createInlinePreview(reference));
-
-    const label = document.createElement("span");
-    label.className = "shrink-0";
-    label.textContent = reference.label;
-    chip.appendChild(label);
-
-    return chip;
-}
-
-function createInlinePreview(reference: CanvasResourceReference) {
-    if ((reference.kind === "image" || reference.kind === "video") && reference.previewUrl) {
-        const media = document.createElement(reference.kind === "image" ? "img" : "video");
-        media.className = `size-[1.18em] shrink-0 rounded-[0.24em] ${reference.kind === "video" ? "bg-black " : ""}object-cover`;
-        media.setAttribute("src", reference.previewUrl);
-        media.setAttribute("alt", "");
-        if (media instanceof HTMLVideoElement) {
-            media.muted = true;
-            media.preload = "metadata";
-        }
-        return media;
-    }
-    const fallback = document.createElement("span");
-    fallback.className = "grid size-[1.18em] shrink-0 place-items-center rounded-[0.24em] bg-current/10";
-    fallback.textContent = reference.kind === "audio" ? "♪" : reference.kind === "video" ? "▶" : reference.kind === "image" ? "□" : reference.kind === "skill" ? "✦" : "T";
-    return fallback;
-}
-
-function MentionMenu({ anchor, references, activeIndex, theme, onSelect }: { anchor: HTMLElement; references: CanvasResourceReference[]; activeIndex: number; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; onSelect: (reference: CanvasResourceReference) => void }) {
-    const selectedRef = useRef(false);
-    const rect = anchor.getBoundingClientRect();
-    const boundary = anchor.closest(".ant-modal-content")?.getBoundingClientRect() || { left: 8, top: 8, right: window.innerWidth - 8, bottom: window.innerHeight - 8 };
-    const menuWidth = 256;
-    const maxMenuHeight = 224;
-    const gap = 6;
-    const left = clamp(rect.left, boundary.left + 8, boundary.right - menuWidth - 8);
-    const showAbove = rect.bottom + gap + maxMenuHeight > boundary.bottom && rect.top - gap - maxMenuHeight >= boundary.top;
-    const top = clamp(showAbove ? rect.top - gap - maxMenuHeight : rect.bottom + gap, boundary.top + 8, boundary.bottom - maxMenuHeight - 8);
-
-    const stopCanvasInteraction = (event: PointerEvent | MouseEvent) => {
-        event.stopPropagation();
-    };
-    const selectReference = (reference: CanvasResourceReference) => {
-        if (selectedRef.current) return;
-        selectedRef.current = true;
-        onSelect(reference);
-    };
-
-    return createPortal(
-        <div
-            data-canvas-resource-mention-menu="true"
-            className="fixed z-[1300] max-h-56 w-64 overflow-y-auto rounded-xl border p-1 shadow-2xl backdrop-blur-md"
-            style={{ left, top, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
-            onPointerDown={stopCanvasInteraction}
-            onMouseDown={stopCanvasInteraction}
-            onClick={(event) => event.stopPropagation()}
-        >
-            {references.map((reference, index) => (
-                <button
-                    key={reference.id}
-                    type="button"
-                    className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition"
-                    style={{ background: index === activeIndex ? theme.toolbar.activeBg : "transparent", color: index === activeIndex ? theme.toolbar.activeText : theme.node.text }}
-                    onPointerDown={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        selectReference(reference);
-                    }}
-                    onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        selectReference(reference);
-                    }}
-                >
-                    <ReferencePreview reference={reference} />
-                    <span className="min-w-0 flex-1">
-                        <span className="block font-medium">{reference.label}</span>
-                        {reference.kind !== "skill" ? <span className="block truncate opacity-65">{reference.text || reference.title}</span> : null}
-                    </span>
-                </button>
-            ))}
-        </div>,
-        document.body,
-    );
-}
-
-function ReferencePreview({ reference }: { reference: CanvasResourceReference }) {
-    if (reference.kind === "image" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="size-9 rounded-md object-cover" />;
-    if (reference.kind === "video" && reference.previewUrl) return <video src={reference.previewUrl} className="size-9 rounded-md bg-black object-cover" muted preload="metadata" />;
-    if (reference.kind === "skill") {
-        return (
-            <span className="grid size-9 shrink-0 place-items-center rounded-md bg-cyan-500/12 text-cyan-600 dark:text-cyan-200">
-                <Sparkles className="size-4" />
-            </span>
-        );
-    }
-    const Icon = reference.kind === "audio" ? Music2 : reference.kind === "video" ? Video : reference.kind === "image" ? ImageIcon : FileText;
-    return (
-        <span className="grid size-9 shrink-0 place-items-center rounded-md bg-black/10">
-            <Icon className="size-4" />
-        </span>
-    );
-}
-
-function splitMentionText(value: string, references: CanvasResourceReference[]) {
-    if (!references.length || !value) return value ? [{ type: "text", text: value } as MentionTextPart] : [];
-    const referenceByToken = new Map(references.map((reference) => [`@${reference.label}`, reference]));
-    const tokens = [...referenceByToken.keys()].sort((a, b) => b.length - a.length);
-    const parts: MentionTextPart[] = [];
-    let index = 0;
-    while (index < value.length) {
-        const token = tokens.find((item) => value.startsWith(item, index) && hasMentionBoundary(value, index + item.length));
-        if (!token) {
-            const nextTokenIndex = findNextMentionIndex(value, tokens, index + 1);
-            const end = nextTokenIndex < 0 ? value.length : nextTokenIndex;
-            parts.push({ type: "text", text: value.slice(index, end) });
-            index = end;
-            continue;
-        }
-        parts.push({ type: "mention", token, reference: referenceByToken.get(token)! });
-        index += token.length;
-    }
-    return parts;
-}
-
-function renderEditableContent(editor: HTMLElement, value: string, references: CanvasResourceReference[]) {
-    const parts = splitMentionText(value, references);
-    const nodes = parts.map((part) => (part.type === "mention" ? createInlineMentionChip(part.reference, part.token) : document.createTextNode(part.text)));
-    editor.replaceChildren(...nodes);
-}
-
-function findNextMentionIndex(value: string, tokens: string[], fromIndex: number) {
-    let next = -1;
-    tokens.forEach((token) => {
-        const index = value.indexOf(token, fromIndex);
-        if (index >= 0 && hasMentionBoundary(value, index + token.length) && (next < 0 || index < next)) next = index;
-    });
-    return next;
-}
-
-function hasMentionBoundary(value: string, index: number) {
-    const char = value[index];
-    return !char || /\s|[,.!?;:，。！？；：、)\]}】）]/.test(char);
-}
-
-function serializeEditableValue(root: HTMLElement) {
-    return serializeNodeList(root.childNodes).replace(/\u00a0/g, " ");
-}
-
-function serializeNodeList(nodes: NodeListOf<ChildNode> | ChildNode[]) {
-    let text = "";
-    nodes.forEach((node) => {
-        text += serializeNode(node);
-    });
-    return text;
-}
-
-function serializeNode(node: ChildNode): string {
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
-    if (!(node instanceof HTMLElement)) return "";
-    const token = node.dataset.mentionToken;
-    if (token) return token;
-    if (node.tagName === "BR") return "\n";
-    return serializeNodeList(node.childNodes);
-}
-
-function getEditableSelection(root: HTMLElement | null): EditableSelection | null {
-    if (!root) return null;
-    const selection = window.getSelection();
-    if (!selection || !selection.rangeCount) return null;
-    const range = selection.getRangeAt(0);
-    if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
-    const start = offsetForPoint(root, range.startContainer, range.startOffset);
-    const end = offsetForPoint(root, range.endContainer, range.endOffset);
-    return start <= end ? { start, end } : { start: end, end: start };
-}
-
-function offsetForPoint(root: Node, target: Node, targetOffset: number): number {
-    if (root === target) {
-        if (root.nodeType === Node.TEXT_NODE) return targetOffset;
-        return Array.from(root.childNodes)
-            .slice(0, targetOffset)
-            .reduce((offset, node) => offset + plainTextLength(node), 0);
-    }
-    let offset = 0;
-    for (const child of Array.from(root.childNodes)) {
-        if (child === target || child.contains(target)) return offset + offsetForPoint(child, target, targetOffset);
-        offset += plainTextLength(child);
-    }
-    return offset;
-}
-
-function setEditableSelection(root: HTMLElement, offset: number) {
-    const range = document.createRange();
-    const point = pointForOffset(root, Math.max(0, offset));
-    range.setStart(point.node, point.offset);
-    range.collapse(true);
-    const selection = window.getSelection();
-    selection?.removeAllRanges();
-    selection?.addRange(range);
-}
-
-function pointForOffset(root: Node, offset: number): { node: Node; offset: number } {
-    if (root.nodeType === Node.TEXT_NODE) return { node: root, offset: Math.min(offset, root.textContent?.length || 0) };
-    let remaining = offset;
-    const children = Array.from(root.childNodes);
-    for (let index = 0; index < children.length; index += 1) {
-        const child = children[index];
-        const length = plainTextLength(child);
-        if (remaining > length) {
-            remaining -= length;
-            continue;
-        }
-        if (isMentionElement(child)) return { node: root, offset: remaining <= length / 2 ? index : index + 1 };
-        return pointForOffset(child, remaining);
-    }
-    return { node: root, offset: children.length };
-}
-
-function plainTextLength(node: Node): number {
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent?.length || 0;
-    if (node instanceof HTMLElement) {
-        const token = node.dataset.mentionToken;
-        if (token) return token.length;
-        if (node.tagName === "BR") return 1;
-    }
-    return Array.from(node.childNodes).reduce((total, child) => total + plainTextLength(child), 0);
-}
-
-function isMentionElement(node: Node): node is HTMLElement {
-    return node instanceof HTMLElement && Boolean(node.dataset.mentionToken);
-}
-
-function clamp(value: number, min: number, max: number) {
-    if (max < min) return min;
-    return Math.min(Math.max(value, min), max);
-}

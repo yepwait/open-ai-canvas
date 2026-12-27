@@ -1,78 +1,189 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { App, Button, Empty, Input, Modal, Select, Skeleton, Tag } from "antd";
-import { Check, Flame, Heart, RefreshCw, Search, ShieldCheck, Sparkles, Star, UserRound, Zap } from "lucide-react";
+import { CollectionToolbar } from "@/components/layout/collection-toolbar";
+import { AppModal } from "@/components/ui/product/app-modal";
+import { App, Button, Dropdown, Input } from "antd";
+import { ListSearchInput } from "@/components/ui/base/list-search-input";
+import { Tooltip } from "@/components/ui/base/tooltip";
 
-import { CollectionGrid, ListToolbar, PageHeader, PaginationBar, WorkspacePage } from "@/components/layout/workspace-page";
-import { renderSkillPrompt } from "@/lib/canvas/canvas-skill-mentions";
-import { activateSkill, deactivateSkill, favoriteSkill, getCommunitySkill, listActivatedSkills, listCommunitySkills, listFavoriteSkills, skillImageUrl, unfavoriteSkill, type UpdreamSkill, type UpdreamSkillSort } from "@/services/api/skills";
+import {
+    Boxes,
+    Check,
+    ChevronDown,
+    ChevronRight,
+    Clapperboard,
+    FolderInput,
+    FolderPlus,
+    Globe2,
+    Heart,
+    Library,
+    LoaderCircle,
+    Lock,
+    Megaphone,
+    MoreHorizontal,
+    Palette,
+    Pencil,
+    Plus,
+    Puzzle,
+    ShoppingBag,
+    Sparkles,
+    Trash2,
+    UserRound,
+    Users,
+    Info,
+    LayoutGrid,
+    Store,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router";
 
-type SkillTab = "featured" | "all" | "activated" | "favorites";
+import { PageHeader, PaginationBar, WorkspacePage } from "@/components/layout/workspace-page";
+import { WorkspaceErrorState, WorkspaceState } from "@/components/layout/workspace-state";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { cn } from "@/lib/utils";
+import { fallbackSkillCategories, formatSkillCount, skillAccent, skillCategoryLabel, skillGlyph } from "@/pages/skills/skill-catalog";
+import { SkillDetailModal } from "@/pages/skills/skill-detail-drawer";
+import { SkillEditorDrawer } from "@/pages/skills/skill-editor-drawer";
+import { SkillInstallModal } from "@/pages/skills/skill-install-modal";
+import { SkillShowcaseCover } from "@/pages/skills/skill-showcase-cover";
+import {
+    addSkill,
+    createSkillLibraryCategory,
+    deleteSkill,
+    deleteSkillLibraryCategory,
+    getSkill,
+    likeSkill,
+    listSkillLibraryCategories,
+    listSkills,
+    removeSkill,
+    setSkillLibraryCategory,
+    syncSkill,
+    unlikeSkill,
+    type Skill,
+    type SkillCategory,
+    type SkillLibraryCategory,
+    type SkillLibraryCategoryList,
+    type SkillScope,
+    type SkillSort,
+} from "@/services/api/skills";
+import { useSkillAdministrationAccess } from "@/lib/skill-access";
+import { Select } from "@/components/ui/base/select";
+import { useSkillCuration, curationQuery, curationIcon, effectiveCurationRoot } from "@/components/skills/skill-curation-browser";
+import { SkillRecommendationsModal } from "@/components/skills/skill-recommendations-modal";
 
-const PAGE_SIZE = 20;
-const tabOptions: { label: string; value: SkillTab }[] = [
-    { label: "官方精选技能", value: "featured" },
-    { label: "全部技能", value: "all" },
-    { label: "已激活", value: "activated" },
-    { label: "我的收藏", value: "favorites" },
+const scopeOptions: { label: string; value: SkillScope; icon: LucideIcon }[] = [
+    { label: "技能广场", value: "public", icon: Store },
+    { label: "我的技能", value: "mine", icon: Library },
+    { label: "我创建的", value: "created", icon: UserRound },
+    { label: "我的收藏", value: "favorites", icon: Heart },
 ];
-const sortOptions: { label: string; value: UpdreamSkillSort }[] = [
-    { label: "热门", value: "hot" },
-    { label: "高分", value: "top_rated" },
-    { label: "最新", value: "new" },
+
+/* 分类图标映射：左侧导航里的分类图标，未知分类回退 Boxes。 */
+const categoryIcons: Record<string, LucideIcon> = {
+    drama: Clapperboard,
+    ecommerce: ShoppingBag,
+    creative: Palette,
+    social: Megaphone,
+    others: Puzzle,
+};
+const categoryIconOf = (value: string) => categoryIcons[value] ?? Boxes;
+
+const sortOptions: { label: string; value: SkillSort }[] = [
+    { label: "最多加入", value: "popular" },
+    { label: "最新发布", value: "new" },
+    { label: "最近更新", value: "updated" },
 ];
 
+/**
+ * 技能库：左侧一条导航（范围 → 当前范围下的分类），右侧是结果标题、搜索排序和卡片网格。
+ * 范围切换会清空分类筛选，避免切到「我的技能」后仍带着广场分类这类看不见的过滤条件。
+ */
 export default function SkillsPage() {
-    const { message } = App.useApp();
-    const [tab, setTab] = useState<SkillTab>("featured");
-    const [sort, setSort] = useState<UpdreamSkillSort>("hot");
-    const [category, setCategory] = useState("all");
-    const [categories, setCategories] = useState<string[]>([]);
+    const { curation, error: curationError, retry: retryCuration } = useSkillCuration();
+    const [platformCategory, setPlatformCategory] = useState("");
+    const { message, modal } = App.useApp();
+    const navigate = useNavigate();
+    const [scope, setScope] = useState<SkillScope>("public");
+    const [sort, setSort] = useState<SkillSort>("popular");
     const [search, setSearch] = useState("");
-    const [debouncedSearch, setDebouncedSearch] = useState("");
-    const [page, setPage] = useState(1);
-    const [pageSize, setPageSize] = useState(PAGE_SIZE);
-    const [skills, setSkills] = useState<UpdreamSkill[]>([]);
-    const [total, setTotal] = useState(0);
-    const [loading, setLoading] = useState(false);
-    const [detailLoading, setDetailLoading] = useState(false);
-    const [activeSkill, setActiveSkill] = useState<UpdreamSkill | null>(null);
-    const [mutatingDir, setMutatingDir] = useState<string | null>(null);
-    const [reloadKey, setReloadKey] = useState(0);
-    const isPagedTab = tab === "featured" || tab === "all";
-
+    const debouncedSearch = useDebouncedValue(search, 250);
+    const [tag, setTag] = useState("all");
     useEffect(() => {
-        const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 260);
-        return () => window.clearTimeout(timer);
-    }, [search]);
+        if (curation?.enabled) setTag("all");
+    }, [curation?.enabled]);
+    const [libraryCategoryId, setLibraryCategoryId] = useState("all");
+    const [libraryCategoryList, setLibraryCategoryList] = useState<SkillLibraryCategoryList | null>(null);
+    const [libraryCategoryError, setLibraryCategoryError] = useState("");
+    const [categoryEditorOpen, setCategoryEditorOpen] = useState(false);
+    const [categoryName, setCategoryName] = useState("");
+    const [categoryScope, setCategoryScope] = useState<"personal" | "platform">("personal");
+    const [categorySaving, setCategorySaving] = useState(false);
+    const [page, setPage] = useState(1);
+    const [pageSize, setPageSize] = useState(20);
+    const [skills, setSkills] = useState<Skill[]>([]);
+    const [categories, setCategories] = useState<SkillCategory[]>(fallbackSkillCategories);
+    const [total, setTotal] = useState(0);
+    const [scopeCounts, setScopeCounts] = useState<Partial<Record<SkillScope, number>>>({});
+    const [countsKey, setCountsKey] = useState(0);
+    const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState("");
+    const [reloadKey, setReloadKey] = useState(0);
+    const [activeSkill, setActiveSkill] = useState<Skill | null>(null);
+    const [detailLoading, setDetailLoading] = useState(false);
+    const [mutatingID, setMutatingID] = useState("");
+    const [editorOpen, setEditorOpen] = useState(false);
+    const [installOpen, setInstallOpen] = useState(false);
+    const [recommendationsOpen, setRecommendationsOpen] = useState(false);
+    const [editingSkill, setEditingSkill] = useState<Skill | null>(null);
+    const isAdmin = useSkillAdministrationAccess();
+    const isLibraryScope = scope === "mine" || scope === "created";
+    const libraryCategoryScope = scope === "created" ? "created" : "mine";
+
+    const reload = useCallback(() => setReloadKey((value) => value + 1), []);
+    const refreshCounts = useCallback(() => setCountsKey((value) => value + 1), []);
+    const selectScope = (next: SkillScope) => {
+        setScope(next);
+        setTag("all");
+        setPlatformCategory("");
+        setLibraryCategoryId("all");
+        setPage(1);
+    };
+    const selectMarketplaceCategory = (categoryId: string, nextPlatformCategory = "") => {
+        setTag(categoryId);
+        setPlatformCategory(nextPlatformCategory);
+        setPage(1);
+    };
+    const selectLibraryCategory = (categoryId: string) => {
+        setLibraryCategoryId(categoryId);
+        setPage(1);
+    };
+
+    /* 平台策展分类失效（被停用或策展关闭）时回到「全部」，原先由下拉选择器承担的校验移到这里。 */
+    useEffect(() => {
+        if (!platformCategory) return;
+        const valid = platformCategory === "__uncategorized__" || (platformCategory.startsWith("root:") ? curation?.roots?.some((root) => root.id === platformCategory.slice(5)) : curation?.categories.some((item) => item.id === platformCategory));
+        if (!curation?.enabled || !valid) {
+            setPlatformCategory("");
+            setPage(1);
+        }
+    }, [curation, platformCategory]);
 
     useEffect(() => {
         let cancelled = false;
         setLoading(true);
-        const request =
-            tab === "activated"
-                ? listActivatedSkills().then(({ skills }) => ({ skills, total: skills.length, page: 1, page_size: skills.length || pageSize, categories: [] as string[] }))
-                : tab === "favorites"
-                  ? listFavoriteSkills().then(({ skills }) => ({ skills, total: skills.length, page: 1, page_size: skills.length || pageSize, categories: [] as string[] }))
-                  : listCommunitySkills({
-                        page,
-                        page_size: pageSize,
-                        sort: tab === "featured" ? "hot" : sort,
-                        search: debouncedSearch,
-                        categories: category === "all" ? undefined : [category],
-                    });
-
-        request
+        setLoadError("");
+        const libraryFilter = isLibraryScope ? (libraryCategoryId === "__uncategorized__" ? { libraryUncategorized: true } : libraryCategoryId !== "all" ? { libraryCategoryId } : {}) : {};
+        listSkills({ page, pageSize, scope, sort, search: debouncedSearch || undefined, tag: !isLibraryScope && tag !== "all" ? tag : undefined, ...libraryFilter, ...(isLibraryScope ? {} : curationQuery(curation, platformCategory)) })
             .then((result) => {
                 if (cancelled) return;
                 setSkills(result.skills);
-                setTotal(result.total);
-                if (result.categories.length) setCategories((current) => Array.from(new Set([...current, ...result.categories])).sort((a, b) => a.localeCompare(b, "zh-CN")));
+                setTotal(result.totalCount);
+                if (result.categories.length) setCategories(result.categories);
             })
             .catch((error) => {
                 if (cancelled) return;
                 setSkills([]);
                 setTotal(0);
-                message.error(error instanceof Error ? error.message : "技能加载失败");
+                setLoadError(error instanceof Error ? error.message : "技能加载失败");
             })
             .finally(() => {
                 if (!cancelled) setLoading(false);
@@ -80,363 +191,782 @@ export default function SkillsPage() {
         return () => {
             cancelled = true;
         };
-    }, [category, debouncedSearch, message, page, pageSize, reloadKey, sort, tab]);
+    }, [debouncedSearch, isLibraryScope, libraryCategoryId, page, pageSize, reloadKey, scope, sort, tag, curation, platformCategory]);
 
-    const visibleSkills = useMemo(() => {
-        if (isPagedTab || !debouncedSearch) return skills;
-        const query = debouncedSearch.toLowerCase();
-        return skills.filter((skill) => `${skill.name} ${skill.description} ${skill.uploader_name}`.toLowerCase().includes(query));
-    }, [debouncedSearch, isPagedTab, skills]);
-    const displayedSkills = isPagedTab ? visibleSkills : visibleSkills.slice((page - 1) * pageSize, page * pageSize);
-    const displayedTotal = isPagedTab ? total : visibleSkills.length;
+    /* 范围计数：每个范围只取 1 条记录读 totalCount，与当前搜索/分类无关，写操作后刷新。 */
+    useEffect(() => {
+        let cancelled = false;
+        void Promise.allSettled(scopeOptions.map((option) => listSkills({ scope: option.value, page: 1, pageSize: 1 }))).then((results) => {
+            if (cancelled) return;
+            const next: Partial<Record<SkillScope, number>> = {};
+            results.forEach((result, index) => {
+                if (result.status === "fulfilled") next[scopeOptions[index].value] = result.value.totalCount;
+            });
+            setScopeCounts(next);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [reloadKey, countsKey]);
 
-    const openSkill = async (skill: UpdreamSkill) => {
+    useEffect(() => {
+        let cancelled = false;
+        setLibraryCategoryError("");
+        listSkillLibraryCategories(libraryCategoryScope)
+            .then((result) => {
+                if (!cancelled) setLibraryCategoryList(result);
+            })
+            .catch((error) => {
+                if (!cancelled) {
+                    setLibraryCategoryList(null);
+                    setLibraryCategoryError(error instanceof Error ? error.message : "技能库分类加载失败");
+                }
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [libraryCategoryScope, reloadKey]);
+
+    const curationRoots = curation?.enabled ? (curation.roots || []).filter((root) => root.enabled !== false) : [];
+    const browseCategories: (SkillCategory & { iconKey?: string })[] = curation?.enabled ? curationRoots.map((root) => ({ value: root.id, label: root.name, iconKey: root.iconKey })) : categories;
+    const activeCurationCategory = curation?.enabled && platformCategory && !platformCategory.startsWith("root:") && platformCategory !== "__uncategorized__" ? curation.categories.find((item) => item.id === platformCategory) : undefined;
+    const activeCurationRootId = platformCategory.startsWith("root:") ? platformCategory.slice(5) : activeCurationCategory?.rootTag || "";
+    const libraryCategories = libraryCategoryList?.categories ?? [];
+    const scopeLabel = scopeOptions.find((option) => option.value === scope)?.label || "技能";
+    const viewLabel = isLibraryScope
+        ? libraryCategoryId === "all"
+            ? scopeLabel
+            : libraryCategoryId === "__uncategorized__"
+              ? "未分类"
+              : libraryCategories.find((category) => category.id === libraryCategoryId)?.name || "分类"
+        : curation?.enabled && platformCategory
+          ? platformCategory === "__uncategorized__"
+              ? "未细分"
+              : [curationRoots.find((root) => root.id === activeCurationRootId)?.name, activeCurationCategory?.name].filter(Boolean).join(" / ") || "分类"
+          : tag !== "all"
+            ? skillCategoryLabel(tag, categories)
+            : scopeLabel;
+    const categoryFiltered = isLibraryScope ? libraryCategoryId !== "all" : Boolean(platformCategory) || tag !== "all";
+    const filtersActive = Boolean(search || categoryFiltered || sort !== "popular");
+    const resetFilters = useCallback(() => {
+        setSearch("");
+        setTag("all");
+        setPlatformCategory("");
+        setLibraryCategoryId("all");
+        setSort("popular");
+        setPage(1);
+    }, []);
+
+    const openSkill = async (skill: Skill) => {
         setActiveSkill(skill);
         setDetailLoading(true);
         try {
-            const result = await getCommunitySkill(skill.dir);
+            const result = await getSkill(skill.skillId);
             setActiveSkill(result.skill);
             patchSkill(result.skill);
         } catch (error) {
             message.error(error instanceof Error ? error.message : "技能详情加载失败");
+            setActiveSkill(null);
         } finally {
             setDetailLoading(false);
         }
     };
 
-    const patchSkill = (next: UpdreamSkill) => {
-        setSkills((items) =>
-            items.flatMap((item) => {
-                if (item.dir !== next.dir) return [item];
-                const merged = mergeSkill(item, next);
-                if (tab === "activated" && !merged.activated) return [];
-                if (tab === "favorites" && !merged.liked) return [];
-                return [merged];
-            }),
+    const openEditor = async (skill?: Skill) => {
+        if (!isAdmin) return;
+        if (!skill) {
+            setEditingSkill(null);
+            setEditorOpen(true);
+            return;
+        }
+        try {
+            const result = skill.instruction ? { skill } : await getSkill(skill.skillId);
+            setActiveSkill(null);
+            setEditingSkill(result.skill);
+            setEditorOpen(true);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "技能读取失败");
+        }
+    };
+
+    const openWorkbench = (skill: Skill) => {
+        if (!isAdmin || !skill.isOwner) return;
+        setActiveSkill(null);
+        navigate(`/skills/${encodeURIComponent(skill.skillId)}/edit`);
+    };
+
+    const patchSkill = (next: Skill) => {
+        setSkills((items) => items.map((item) => (item.skillId === next.skillId ? { ...item, ...next, instruction: next.instruction || item.instruction } : item)));
+        setActiveSkill((current) => (current?.skillId === next.skillId ? { ...current, ...next, instruction: next.instruction || current.instruction } : current));
+    };
+
+    const toggleAdded = async (skill: Skill) => {
+        if (skill.isOwner) return;
+        setMutatingID(skill.skillId);
+        try {
+            const result = skill.isAdded ? await removeSkill(skill.skillId) : await addSkill(skill.skillId);
+            patchSkill(result.skill);
+            message.success(result.skill.isAdded ? "已加入我的技能" : "已从我的技能移除");
+            if (scope === "mine") reload();
+            else refreshCounts();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "技能状态更新失败");
+        } finally {
+            setMutatingID("");
+        }
+    };
+
+    const toggleLiked = async (skill: Skill) => {
+        setMutatingID(skill.skillId);
+        try {
+            const result = skill.isLike ? await unlikeSkill(skill.skillId) : await likeSkill(skill.skillId);
+            patchSkill(result.skill);
+            message.success(result.skill.isLike ? "已收藏" : "已取消收藏");
+            if (scope === "favorites" && !result.skill.isLike) reload();
+            else refreshCounts();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "收藏状态更新失败");
+        } finally {
+            setMutatingID("");
+        }
+    };
+
+    const synchronizeSkill = async (skill: Skill) => {
+        if (!isAdmin) return;
+        setMutatingID(skill.skillId);
+        try {
+            const result = await syncSkill(skill.skillId);
+            patchSkill(result.skill);
+            message.success(result.skill.versionId === skill.versionId ? "已是最新版本" : "已同步最新版本");
+            reload();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "GitHub 技能同步失败");
+        } finally {
+            setMutatingID("");
+        }
+    };
+
+    const confirmDelete = (skill: Skill) => {
+        if (!isAdmin) return;
+        modal.confirm({
+            title: `删除“${skill.skillName}”？`,
+            content: "删除后，其他用户将无法继续使用该技能，已有加入和收藏关系也会一并移除。",
+            okText: "删除技能",
+            okButtonProps: { danger: true },
+            cancelText: "取消",
+            onOk: async () => {
+                try {
+                    await deleteSkill(skill.skillId);
+                    setActiveSkill(null);
+                    message.success("技能已删除");
+                    reload();
+                } catch (error) {
+                    message.error(error instanceof Error ? error.message : "技能删除失败");
+                    throw error;
+                }
+            },
+        });
+    };
+
+    const saveLibraryCategory = async () => {
+        const name = categoryName.trim();
+        if (!name) {
+            message.error("请输入分类名称");
+            return;
+        }
+        setCategorySaving(true);
+        try {
+            await createSkillLibraryCategory({ name, scope: isAdmin ? categoryScope : "personal" });
+            message.success("技能库分类已创建");
+            setCategoryEditorOpen(false);
+            setCategoryName("");
+            setLibraryCategoryId("all");
+            setPage(1);
+            reload();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "分类创建失败");
+        } finally {
+            setCategorySaving(false);
+        }
+    };
+
+    const confirmDeleteLibraryCategory = (category: SkillLibraryCategory) => {
+        modal.confirm({
+            title: `删除分类“${category.name}”？`,
+            content: "删除分类只会解除技能与该分类的关联，不会删除技能本身。",
+            okText: "删除分类",
+            okButtonProps: { danger: true },
+            cancelText: "取消",
+            onOk: async () => {
+                try {
+                    await deleteSkillLibraryCategory(category.id);
+                    if (libraryCategoryId === category.id) setLibraryCategoryId("all");
+                    message.success("分类已删除，技能仍保留在技能库中");
+                    reload();
+                } catch (error) {
+                    message.error(error instanceof Error ? error.message : "分类删除失败");
+                    throw error;
+                }
+            },
+        });
+    };
+
+    const assignLibraryCategory = async (skill: Skill, categoryId: string) => {
+        setMutatingID(skill.skillId);
+        try {
+            const result = await setSkillLibraryCategory(skill.skillId, categoryId);
+            patchSkill(result.skill);
+            message.success(categoryId ? "技能已归类" : "已取消技能归类");
+            reload();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "技能归类失败");
+        } finally {
+            setMutatingID("");
+        }
+    };
+
+    const openCategoryEditor = () => {
+        setCategoryName("");
+        setCategoryScope("personal");
+        setCategoryEditorOpen(true);
+    };
+
+    const renderSkillCard = (skill: Skill) => {
+        const rootId = curation?.enabled ? effectiveCurationRoot(skill, curation) : "";
+        const rootLabel = rootId ? curationRoots.find((root) => root.id === rootId)?.name : undefined;
+        return (
+            <SkillCard
+                key={skill.skillId}
+                skill={skill}
+                accentKey={rootId && rootId !== "__unassigned__" ? rootId : skill.tag}
+                categoryLabel={!isLibraryScope && !categoryFiltered ? rootLabel || skillCategoryLabel(skill.tag, categories) : undefined}
+                libraryCategories={libraryCategories}
+                canCategorize={isLibraryScope}
+                canManage={isAdmin && skill.isOwner}
+                loading={mutatingID === skill.skillId}
+                onOpen={() => void openSkill(skill)}
+                onAdd={() => void toggleAdded(skill)}
+                onLike={() => void toggleLiked(skill)}
+                onEdit={() => void openEditor(skill)}
+                onOpenWorkbench={() => openWorkbench(skill)}
+                onDelete={() => confirmDelete(skill)}
+                onSetLibraryCategory={(categoryId) => void assignLibraryCategory(skill, categoryId)}
+            />
         );
-        setActiveSkill((current) => (current?.dir === next.dir ? mergeSkill(current, next) : current));
     };
 
-    const toggleActivation = async (skill: UpdreamSkill) => {
-        setMutatingDir(skill.dir);
-        try {
-            const result = skill.activated ? await deactivateSkill(skill.dir) : await activateSkill(skill.dir);
-            patchSkill(result.skill);
-            message.success(result.skill.activated ? "已激活" : "已取消激活");
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "状态更新失败");
-        } finally {
-            setMutatingDir(null);
-        }
-    };
+    const skillContent =
+        loading && !skills.length ? (
+            <SkillSkeleton />
+        ) : loadError ? (
+            <WorkspaceErrorState compact description={loadError} onRetry={reload} />
+        ) : skills.length ? (
+            <div className={cn("skill-tile-grid", loading && "is-refreshing")} aria-busy={loading}>
+                {skills.map(renderSkillCard)}
+            </div>
+        ) : (
+            <WorkspaceState
+                compact
+                className="min-h-[188px]"
+                icon="skills"
+                title={filtersActive ? (search.trim() ? `没有找到与“${search.trim()}”相关的技能` : "没有符合筛选条件的技能") : scope === "created" ? "还没有创建技能" : scope === "public" ? "技能广场还是空的" : "这里还没有技能"}
+                description={
+                    filtersActive
+                        ? "换一个关键词或分类，或清除筛选后查看全部。"
+                        : scope === "favorites"
+                          ? "收藏的公开技能会显示在这里。"
+                          : scope === "mine"
+                            ? "从技能广场加入后会显示在这里。"
+                            : isAdmin
+                              ? "创建并公开第一个技能，其他用户就能直接加入使用。"
+                              : "管理员发布的公开技能会显示在这里。"
+                }
+                action={
+                    filtersActive ? (
+                        <Button onClick={resetFilters}>清除筛选</Button>
+                    ) : scope === "mine" ? (
+                        <Button onClick={() => selectScope("public")}>去技能广场</Button>
+                    ) : isAdmin && (scope === "created" || scope === "public") ? (
+                        <Button type="primary" icon={<Plus className="size-4" />} onClick={() => setInstallOpen(true)}>
+                            安装技能
+                        </Button>
+                    ) : undefined
+                }
+            />
+        );
 
-    const toggleFavorite = async (skill: UpdreamSkill) => {
-        setMutatingDir(skill.dir);
-        try {
-            const result = skill.liked ? await unfavoriteSkill(skill.dir) : await favoriteSkill(skill.dir);
-            patchSkill(result.skill);
-            message.success(result.skill.liked ? "已收藏" : "已取消收藏");
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "收藏更新失败");
-        } finally {
-            setMutatingDir(null);
-        }
-    };
+    const railItem = ({ key, label, icon: Icon, count, active, nested = false, onClick }: { key: string; label: string; icon?: LucideIcon; count?: number; active: boolean; nested?: boolean; onClick: () => void }) => (
+        <button key={key} type="button" className={cn("skills-rail-item", nested && "is-nested")} aria-pressed={active} onClick={onClick}>
+            {Icon ? <Icon aria-hidden="true" /> : null}
+            <span className="skills-rail-item-label">{label}</span>
+            {count !== undefined ? <span className="skills-rail-count">{formatSkillCount(count)}</span> : null}
+        </button>
+    );
 
-    const refresh = () => {
-        setPage(1);
-        setDebouncedSearch(search.trim());
-        setReloadKey((value) => value + 1);
-    };
+    const marketplaceAllActive = tag === "all" && !platformCategory;
 
     return (
         <>
-            <WorkspacePage grid>
-                <PageHeader
-                    title="技能库大厅"
-                    description="浏览 Updream 技能，管理激活与收藏。"
-                    meta={<span className="text-xs text-foreground/45">{displayedTotal} 个技能</span>}
-                    actions={
-                        <Button icon={<RefreshCw className="size-4" />} loading={loading} onClick={refresh}>
-                            刷新
-                        </Button>
-                    }
-                />
-                <ListToolbar
-                    active={Boolean(search || category !== "all" || tab !== "featured" || sort !== "hot")}
-                    onReset={() => {
-                        setSearch("");
-                        setDebouncedSearch("");
-                        setCategory("all");
-                        setTab("featured");
-                        setSort("hot");
-                        setPage(1);
-                    }}
-                >
-                    <Input
-                        allowClear
-                        className="w-full sm:w-80"
-                        prefix={<Search className="size-4 text-foreground/40" />}
-                        value={search}
-                        placeholder="搜索技能或作者"
-                        onChange={(event) => {
-                            setPage(1);
-                            setSearch(event.target.value);
-                        }}
-                    />
-                    <Select
-                        className="w-44"
-                        value={tab}
-                        options={tabOptions}
-                        onChange={(value) => {
-                            setTab(value);
-                            setPage(1);
-                        }}
-                    />
-                    {isPagedTab ? (
-                        <Select
-                            className="w-40"
-                            value={category}
-                            options={[{ label: "全部分类", value: "all" }, ...categories.map((value) => ({ label: value, value }))]}
-                            onChange={(value) => {
-                                setCategory(value);
-                                setPage(1);
-                            }}
-                        />
-                    ) : null}
-                    {isPagedTab ? (
-                        <Select
-                            className="w-32"
-                            disabled={tab === "featured"}
-                            value={tab === "featured" ? "hot" : sort}
-                            options={sortOptions}
-                            onChange={(value) => {
-                                setSort(value);
-                                setPage(1);
-                            }}
-                        />
-                    ) : null}
-                </ListToolbar>
+            <WorkspacePage className="library-page skills-library-page" grid>
+                <div className="studio-band skills-library-band">
+                    <PageHeader title="技能库" description="把提示词、角色设定和创作方法，变成随时可用的能力。" />
+                </div>
 
-                {loading ? (
-                    <SkillSkeleton />
-                ) : displayedSkills.length ? (
-                    <CollectionGrid>
-                        {displayedSkills.map((skill) => (
-                            <SkillCard key={skill.dir} skill={skill} loading={mutatingDir === skill.dir} onOpen={() => openSkill(skill)} onActivate={() => toggleActivation(skill)} onFavorite={() => toggleFavorite(skill)} />
-                        ))}
-                    </CollectionGrid>
-                ) : (
-                    <section className="flex min-h-[360px] flex-col items-center justify-center text-center">
-                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<span className="text-foreground/50">暂无匹配技能</span>} />
+                <div className="skills-browser">
+                    <aside className="skills-rail" aria-label="技能导航">
+                        <nav className="skills-rail-group" aria-label="技能范围">
+                            {scopeOptions.map((option) => railItem({ key: option.value, label: option.label, icon: option.icon, count: scopeCounts[option.value], active: scope === option.value, onClick: () => selectScope(option.value) }))}
+                        </nav>
+
+                        {!isLibraryScope ? (
+                            <section className="skills-rail-section" aria-labelledby="skills-rail-categories">
+                                <div className="skills-rail-heading">
+                                    <span id="skills-rail-categories" className="collection-filter-label">
+                                        分类
+                                    </span>
+                                </div>
+                                {curationError ? (
+                                    <div className="skills-rail-error" role="alert">
+                                        {curationError}
+                                        <Button type="link" size="small" onClick={retryCuration}>
+                                            重试
+                                        </Button>
+                                    </div>
+                                ) : null}
+                                <div className="skills-rail-group">
+                                    {railItem({ key: "all", label: "全部", icon: LayoutGrid, active: marketplaceAllActive, onClick: () => selectMarketplaceCategory("all") })}
+                                    {browseCategories.map((category) => {
+                                        const Icon = curation?.enabled ? curationIcon(category.iconKey) : categoryIconOf(category.value);
+                                        if (!curation?.enabled) return railItem({ key: category.value, label: category.label, icon: Icon, count: category.count, active: tag === category.value, onClick: () => selectMarketplaceCategory(category.value) });
+                                        const children = activeCurationRootId === category.value ? curation.categories.filter((item) => item.rootTag === category.value && item.enabled !== false) : [];
+                                        return [
+                                            railItem({ key: category.value, label: category.label, icon: Icon, active: platformCategory === `root:${category.value}`, onClick: () => selectMarketplaceCategory("all", `root:${category.value}`) }),
+                                            ...children.map((child) => railItem({ key: child.id, label: child.name, nested: true, active: platformCategory === child.id, onClick: () => selectMarketplaceCategory("all", child.id) })),
+                                        ];
+                                    })}
+                                    {curation?.enabled
+                                        ? railItem({ key: "__uncategorized__", label: "未细分", icon: FolderInput, active: platformCategory === "__uncategorized__", onClick: () => selectMarketplaceCategory("all", "__uncategorized__") })
+                                        : null}
+                                </div>
+                            </section>
+                        ) : (
+                            <section className="skills-rail-section" aria-labelledby="skills-rail-library">
+                                <div className="skills-rail-heading">
+                                    <span id="skills-rail-library" className="collection-filter-label">
+                                        我的分类
+                                    </span>
+                                    <Tooltip title="新建分类">
+                                        <button type="button" className="product-icon-button skills-rail-add" aria-label="新建技能库分类" onClick={openCategoryEditor}>
+                                            <FolderPlus />
+                                        </button>
+                                    </Tooltip>
+                                </div>
+                                {libraryCategoryError ? (
+                                    <div className="skills-rail-error" role="alert">
+                                        {libraryCategoryError}
+                                        <Button type="link" size="small" onClick={reload}>
+                                            重试
+                                        </Button>
+                                    </div>
+                                ) : null}
+                                <div className="skills-rail-group">
+                                    {railItem({ key: "all", label: "全部", icon: Library, count: libraryCategoryList?.totalCount, active: libraryCategoryId === "all", onClick: () => selectLibraryCategory("all") })}
+                                    {railItem({
+                                        key: "__uncategorized__",
+                                        label: "未分类",
+                                        icon: FolderInput,
+                                        count: libraryCategoryList?.uncategorizedCount,
+                                        active: libraryCategoryId === "__uncategorized__",
+                                        onClick: () => selectLibraryCategory("__uncategorized__"),
+                                    })}
+                                    {libraryCategories.map((category) => (
+                                        <div key={category.id} className="skills-rail-row">
+                                            {railItem({
+                                                key: category.id,
+                                                label: category.name,
+                                                icon: category.scope === "platform" ? Globe2 : FolderInput,
+                                                count: category.count,
+                                                active: libraryCategoryId === category.id,
+                                                onClick: () => selectLibraryCategory(category.id),
+                                            })}
+                                            {category.scope === "personal" || isAdmin ? (
+                                                <button type="button" className="product-icon-button skills-rail-delete" aria-label={`删除分类${category.name}`} title="删除分类" onClick={() => confirmDeleteLibraryCategory(category)}>
+                                                    <Trash2 aria-hidden="true" />
+                                                </button>
+                                            ) : null}
+                                        </div>
+                                    ))}
+                                    {!libraryCategories.length && libraryCategoryList ? (
+                                        <button type="button" className="skills-rail-item is-hint" onClick={openCategoryEditor}>
+                                            <Plus aria-hidden="true" />
+                                            <span className="skills-rail-item-label">新建分类整理技能</span>
+                                        </button>
+                                    ) : null}
+                                </div>
+                            </section>
+                        )}
+                    </aside>
+
+                    <section className="skills-results" aria-labelledby="skills-results-title">
+                        <div className="skills-results-header">
+                            <div className="skills-results-title">
+                                {viewLabel !== scopeLabel ? (
+                                    <>
+                                        <button type="button" className="skills-results-scope" onClick={() => selectScope(scope)}>
+                                            {scopeLabel}
+                                        </button>
+                                        <ChevronRight className="skills-results-separator" aria-hidden="true" />
+                                    </>
+                                ) : null}
+                                <h2 id="skills-results-title">{viewLabel}</h2>
+                                <span className="app-projects-header-meta">{loading && !skills.length ? "—" : `${total} 个`}</span>
+                            </div>
+                            <CollectionToolbar
+                                label="搜索与排序技能"
+                                active={filtersActive}
+                                onReset={resetFilters}
+                                trailing={
+                                    <>
+                                        <Button icon={<Sparkles className="size-4" />} onClick={() => setRecommendationsOpen(true)}>
+                                            按行业推荐
+                                        </Button>
+                                        {isAdmin ? (
+                                            <Button type="primary" icon={<Plus className="size-4" />} onClick={() => setInstallOpen(true)}>
+                                                安装技能
+                                            </Button>
+                                        ) : null}
+                                    </>
+                                }
+                            >
+                                <ListSearchInput
+                                    className="min-w-0 sm:!w-56"
+                                    value={search}
+                                    placeholder="搜索技能或作者"
+                                    aria-label="搜索技能或作者"
+                                    onValueChange={(value) => {
+                                        setSearch(value);
+                                        setPage(1);
+                                    }}
+                                />
+                                <Select
+                                    aria-label="技能排序"
+                                    className="w-28"
+                                    value={sort}
+                                    options={sortOptions}
+                                    onChange={(value) => {
+                                        setSort(value);
+                                        setPage(1);
+                                    }}
+                                />
+                            </CollectionToolbar>
+                        </div>
+                        {skillContent}
+                        <PaginationBar
+                            current={page}
+                            pageSize={pageSize}
+                            total={total}
+                            itemLabel="个"
+                            pageSizeOptions={[20, 40, 80]}
+                            onChange={(nextPage, nextPageSize) => {
+                                setPage(nextPageSize !== pageSize ? 1 : nextPage);
+                                setPageSize(nextPageSize);
+                            }}
+                        />
                     </section>
-                )}
-
-                <PaginationBar
-                    current={page}
-                    pageSize={pageSize}
-                    total={displayedTotal}
-                    pageSizeOptions={[20, 40, 80]}
-                    onChange={(nextPage, nextPageSize) => {
-                        setPage(nextPageSize !== pageSize ? 1 : nextPage);
-                        setPageSize(nextPageSize);
-                    }}
-                />
+                </div>
             </WorkspacePage>
 
-            <SkillDetailModal skill={activeSkill} loading={detailLoading} mutating={Boolean(activeSkill && mutatingDir === activeSkill.dir)} onClose={() => setActiveSkill(null)} onActivate={toggleActivation} onFavorite={toggleFavorite} />
+            <AppModal
+                open={categoryEditorOpen}
+                title={
+                    <div className="skills-library-category-title">
+                        <span className="skills-library-category-title-icon">
+                            <FolderPlus className="size-4" aria-hidden="true" />
+                        </span>
+                        <span>
+                            <small>技能库整理</small>
+                            <strong>新建分类</strong>
+                        </span>
+                    </div>
+                }
+                className="library-modal skills-library-category-modal"
+                width="min(480px, calc(100vw - 32px))"
+                centered
+                okText="创建分类"
+                cancelText="取消"
+                okButtonProps={{ disabled: !categoryName.trim() }}
+                confirmLoading={categorySaving}
+                onOk={() => void saveLibraryCategory()}
+                onCancel={() => setCategoryEditorOpen(false)}
+                destroyOnHidden
+            >
+                <div className="skills-library-category-editor">
+                    <div className="skills-library-category-field">
+                        <label htmlFor="skills-library-category-name">分类名称</label>
+                        <Input
+                            id="skills-library-category-name"
+                            autoFocus
+                            maxLength={64}
+                            showCount
+                            value={categoryName}
+                            onChange={(event) => setCategoryName(event.target.value)}
+                            onPressEnter={() => void saveLibraryCategory()}
+                            placeholder="例如：角色设定、分镜、宣发"
+                        />
+                        <span className="skills-library-category-field-hint">最多 64 个字符；名称不能与当前可用分类重名。</span>
+                    </div>
+                    {isAdmin ? (
+                        <div className="skills-library-category-scope">
+                            <span className="skills-library-category-field-label">分类范围</span>
+                            <div className="skills-library-category-scope-options" role="group" aria-label="分类范围">
+                                <button type="button" className={`skills-library-category-scope-option${categoryScope === "personal" ? " is-active" : ""}`} aria-pressed={categoryScope === "personal"} onClick={() => setCategoryScope("personal")}>
+                                    <span className="skills-library-category-scope-icon">
+                                        <UserRound className="size-4" aria-hidden="true" />
+                                    </span>
+                                    <span className="skills-library-category-scope-copy">
+                                        <strong>个人分类</strong>
+                                        <small>仅你自己可见和使用</small>
+                                    </span>
+                                    {categoryScope === "personal" ? <Check className="skills-library-category-scope-check size-4" aria-hidden="true" /> : null}
+                                </button>
+                                <button type="button" className={`skills-library-category-scope-option${categoryScope === "platform" ? " is-active" : ""}`} aria-pressed={categoryScope === "platform"} onClick={() => setCategoryScope("platform")}>
+                                    <span className="skills-library-category-scope-icon">
+                                        <Globe2 className="size-4" aria-hidden="true" />
+                                    </span>
+                                    <span className="skills-library-category-scope-copy">
+                                        <strong>平台分类</strong>
+                                        <small>所有用户可见、可分配</small>
+                                    </span>
+                                    {categoryScope === "platform" ? <Check className="skills-library-category-scope-check size-4" aria-hidden="true" /> : null}
+                                </button>
+                            </div>
+                        </div>
+                    ) : null}
+                    <div className={`skills-library-category-note${categoryScope === "platform" && isAdmin ? " is-platform" : ""}`}>
+                        <Info className="size-4" aria-hidden="true" />
+                        <p>
+                            {categoryScope === "platform" && isAdmin
+                                ? "平台分类对所有用户可见、可分配，并可用于各自的技能库和画布 Agent；不会替换技能广场分类。"
+                                : "个人分类只影响你的技能库和画布 Agent。短剧影视、电商营销是技能广场的共享分类，可在左侧“技能广场”下的分类中筛选。"}
+                        </p>
+                    </div>
+                </div>
+            </AppModal>
+            <SkillDetailModal
+                skill={activeSkill}
+                loading={detailLoading}
+                mutating={Boolean(activeSkill && mutatingID === activeSkill.skillId)}
+                categories={categories}
+                onClose={() => setActiveSkill(null)}
+                onAdd={(skill) => void toggleAdded(skill)}
+                onLike={(skill) => void toggleLiked(skill)}
+                onEdit={(skill) => void openEditor(skill)}
+                onOpenWorkbench={openWorkbench}
+                onSync={(skill) => void synchronizeSkill(skill)}
+            />
+            {isAdmin ? (
+                <SkillInstallModal
+                    open={installOpen}
+                    onClose={() => setInstallOpen(false)}
+                    onInstalled={(skill) => {
+                        setInstallOpen(false);
+                        setActiveSkill(skill);
+                        reload();
+                    }}
+                    onManualCreate={() => {
+                        setInstallOpen(false);
+                        void openEditor();
+                    }}
+                />
+            ) : null}
+            <SkillRecommendationsModal
+                open={recommendationsOpen}
+                onClose={() => setRecommendationsOpen(false)}
+                onInstalled={(installed) => {
+                    if (installed.length) {
+                        reload();
+                        refreshCounts();
+                    }
+                }}
+            />
+            {isAdmin ? (
+                <SkillEditorDrawer
+                    open={editorOpen}
+                    skill={editingSkill}
+                    onClose={() => setEditorOpen(false)}
+                    onSaved={(skill) => {
+                        setEditorOpen(false);
+                        setEditingSkill(null);
+                        setActiveSkill(skill);
+                        reload();
+                    }}
+                />
+            ) : null}
         </>
     );
 }
 
-function SkillCard({ skill, loading, onOpen, onActivate, onFavorite }: { skill: UpdreamSkill; loading: boolean; onOpen: () => void; onActivate: () => void; onFavorite: () => void }) {
+/**
+ * 技能卡：分类色字形 tile + 名称（最多两行）+ 作者行，两行简介，底部是带标签的统计
+ * （likeCount = 收藏数，addedCount = 加入技能库的人数）。
+ * 整卡由名称按钮的伸展点击区打开详情；右上角常显紧凑的加入开关，编辑/更多在底部 hover 出现。
+ */
+function SkillCard({
+    skill,
+    accentKey,
+    categoryLabel,
+    libraryCategories,
+    canCategorize,
+    canManage,
+    loading,
+    onOpen,
+    onAdd,
+    onLike,
+    onEdit,
+    onOpenWorkbench,
+    onDelete,
+    onSetLibraryCategory,
+}: {
+    skill: Skill;
+    accentKey: string;
+    categoryLabel?: string;
+    libraryCategories: SkillLibraryCategory[];
+    canCategorize: boolean;
+    canManage: boolean;
+    loading: boolean;
+    onOpen: () => void;
+    onAdd: () => void;
+    onLike: () => void;
+    onEdit: () => void;
+    onOpenWorkbench: () => void;
+    onDelete: () => void;
+    onSetLibraryCategory: (categoryId: string) => void;
+}) {
+    const currentLibraryCategory = libraryCategories.find((category) => category.id === skill.libraryCategoryId);
+    const libraryCategoryLabel = currentLibraryCategory?.name || (skill.libraryCategoryId ? "已归类" : "未分类");
+    const author = skill.effectiveUser.name || "未知用户";
+    const workbenchLabel = skill.sourceType === "github" ? "在工作台查看" : "在工作台编辑";
+    const likeLabel = `${skill.isLike ? "取消收藏" : "收藏"}，${skill.likeCount} 人已收藏`;
+    const menuItems = [
+        { key: "detail", label: "查看详情" },
+        ...(canManage
+            ? [{ key: "workbench", label: workbenchLabel }, { key: "edit", label: "编辑技能信息" }, { type: "divider" as const }, { key: "delete", label: "删除技能", danger: true }]
+            : skill.isOwner
+              ? []
+              : [{ key: "toggle-added", label: skill.isAdded ? "从我的技能移除" : "加入我的技能", disabled: loading }]),
+    ];
     return (
-        <article className="app-collection-card group h-full">
-            <button type="button" className="block w-full text-left" onClick={onOpen}>
-                <div className="relative aspect-[16/10] overflow-hidden bg-stone-100 dark:bg-stone-900">
-                    {skill.cover_url ? <img src={skillImageUrl(skill.cover_url)} alt="" className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]" /> : <SkillCoverFallback skill={skill} />}
-                    <div className="absolute left-3 top-3 flex flex-wrap gap-1.5">
-                        <span className="rounded-md bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 shadow-sm backdrop-blur dark:bg-stone-950/80 dark:text-stone-200">{featuredLabel(skill.featured_label)}</span>
-                        <span className="rounded-md bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 shadow-sm backdrop-blur dark:bg-stone-950/80 dark:text-stone-200">V{skill.version || "-"}</span>
+        <article className={cn("product-collection-card skill-tile", skill.isAdded && "is-added")} data-accent={skillAccent(accentKey)}>
+            <div className="skill-tile-head">
+                <span className="skill-tile-glyph" aria-hidden="true">
+                    {skillGlyph(skill.skillName)}
+                </span>
+                <div className="skill-tile-heading">
+                    <h3 className="skill-tile-name">
+                        <button type="button" className="skill-tile-open" title={skill.skillName} onClick={onOpen}>
+                            <span className="skill-tile-name-text">{skill.skillName}</span>
+                        </button>
+                    </h3>
+                    <div className="skill-tile-byline">
+                        <span className="skill-tile-author" title={`作者：${author}`}>
+                            {author}
+                        </span>
+                        {canCategorize ? (
+                            <Dropdown
+                                trigger={["click"]}
+                                menu={{
+                                    selectable: true,
+                                    selectedKeys: [skill.libraryCategoryId || "__uncategorized__"],
+                                    items: [{ key: "__uncategorized__", label: "未分类" }, ...libraryCategories.map((category) => ({ key: category.id, label: category.name }))],
+                                    onClick: ({ key }) => onSetLibraryCategory(key === "__uncategorized__" ? "" : key),
+                                }}
+                            >
+                                <button type="button" className="skill-tile-chip is-picker" aria-label={`设置技能分类，当前为${libraryCategoryLabel}`} title="设置技能库分类" disabled={loading}>
+                                    <FolderInput aria-hidden="true" />
+                                    <span>{libraryCategoryLabel}</span>
+                                    <ChevronDown aria-hidden="true" />
+                                </button>
+                            </Dropdown>
+                        ) : categoryLabel ? (
+                            <span className="skill-tile-chip">{categoryLabel}</span>
+                        ) : null}
+                        {skill.isPrivate ? (
+                            <Tooltip title="仅自己可见">
+                                <span className="skill-tile-private" role="img" aria-label="仅自己可见">
+                                    <Lock aria-hidden="true" />
+                                </span>
+                            </Tooltip>
+                        ) : null}
                     </div>
-                </div>
-                <div className="p-3">
-                    <div className="mb-2 flex items-center gap-2 text-xs text-stone-500 dark:text-stone-400">
-                        <SkillIconLabel icon={skill.icon_url} />
-                        <span>{skill.review_status || "approved"}</span>
-                    </div>
-                    <h2 className="line-clamp-1 text-sm font-semibold text-stone-950 dark:text-stone-100">{skill.name}</h2>
-                    <div className="mt-1 flex items-center gap-1.5 text-xs text-stone-500 dark:text-stone-400">
-                        <UserRound className="size-3.5" />
-                        <span className="truncate">{skill.uploader_name || "未知作者"}</span>
-                    </div>
-                    <p className="mt-2 line-clamp-2 min-h-10 text-xs leading-5 text-stone-600 dark:text-stone-300">{skill.description || "暂无简介"}</p>
-                </div>
-            </button>
-            <div className="border-t border-stone-100 px-3 py-3 dark:border-stone-800">
-                <div className="mb-2.5 flex items-center gap-3 text-[11px] text-stone-500 dark:text-stone-400">
-                    <span>{formatCount(skill.usage_count || 0)} 次使用</span>
-                    <span>{skill.avg_rating ? `${skill.avg_rating.toFixed(1)} 分` : "暂无评分"}</span>
-                    <span className="ml-auto">{formatCount(skill.like_count || 0)} 收藏</span>
-                </div>
-                <div className="flex items-center gap-2">
-                    <Button className="flex-1" loading={loading} type={skill.activated ? "default" : "primary"} icon={skill.activated ? <Check className="size-4" /> : <Zap className="size-4" />} onClick={onActivate}>
-                        {skill.activated ? "已激活" : "激活"}
-                    </Button>
-                    <Button className="!w-10" loading={loading} icon={<Heart className={`size-4 ${skill.liked ? "fill-current text-rose-500" : ""}`} />} onClick={onFavorite} aria-label={skill.liked ? "取消收藏" : "收藏"} />
                 </div>
             </div>
+
+            <SkillShowcaseCover media={skill.showcaseMedia} variant="card" />
+            <p className="skill-tile-description">{skill.description || "暂无技能简介"}</p>
+
+            <div className="skill-tile-footer">
+                <Tooltip title={likeLabel}>
+                    <button type="button" disabled={loading} className="skill-tile-stat is-like" aria-pressed={skill.isLike} aria-label={likeLabel} onClick={onLike}>
+                        <Heart aria-hidden="true" />
+                        <span>{formatSkillCount(skill.likeCount)}</span>
+                    </button>
+                </Tooltip>
+                <span className="skill-tile-stat" title={`${skill.addedCount} 人已加入技能库`}>
+                    <Users aria-hidden="true" />
+                    <span>{formatSkillCount(skill.addedCount)} 人加入</span>
+                </span>
+                {/* 次要操作：hover / focus-within 显示，触屏常显；菜单展开时保持可见。 */}
+                <div className="skill-tile-actions">
+                    {canManage ? (
+                        <Tooltip title={workbenchLabel}>
+                            <button type="button" className="product-icon-button skill-tile-edit" aria-label={`${workbenchLabel}：${skill.skillName}`} onClick={onOpenWorkbench}>
+                                <Pencil />
+                            </button>
+                        </Tooltip>
+                    ) : null}
+                    <Dropdown
+                        trigger={["click"]}
+                        placement="bottomRight"
+                        menu={{
+                            items: menuItems,
+                            onClick: ({ key }) => (key === "detail" ? onOpen() : key === "workbench" ? onOpenWorkbench() : key === "edit" ? onEdit() : key === "delete" ? onDelete() : onAdd()),
+                        }}
+                    >
+                        <button type="button" className="product-icon-button skill-tile-more" aria-label={`${skill.skillName} 更多操作`} title="更多操作">
+                            <MoreHorizontal />
+                        </button>
+                    </Dropdown>
+                </div>
+            </div>
+
+            {/* 加入状态是持久业务状态，常显：未加入为细线 +，已加入为安静的对勾。
+                作者本人的技能不需要「加入」，但也不能什么都不显示——那会让用户把「没有按钮」误判成缺少操作。 */}
+            {skill.isOwner ? (
+                <div className="skill-tile-corner">
+                    <span className="skill-tile-own" title="你创建或导入的技能，其他用户可在广场加入">
+                        我的
+                    </span>
+                </div>
+            ) : (
+                <div className="skill-tile-corner">
+                    <Tooltip title={skill.isAdded ? "已加入我的技能，点击移除" : "加入我的技能"}>
+                        <button type="button" className="skill-tile-add" aria-pressed={skill.isAdded} aria-label={skill.isAdded ? `从我的技能移除 ${skill.skillName}` : `加入我的技能 ${skill.skillName}`} disabled={loading} onClick={onAdd}>
+                            {loading ? <LoaderCircle className="animate-spin" aria-hidden="true" /> : skill.isAdded ? <Check aria-hidden="true" /> : <Plus aria-hidden="true" />}
+                            <span>{skill.isAdded ? "已加入" : "加入"}</span>
+                        </button>
+                    </Tooltip>
+                </div>
+            )}
         </article>
-    );
-}
-
-function SkillDetailModal({ skill, loading, mutating, onClose, onActivate, onFavorite }: { skill: UpdreamSkill | null; loading: boolean; mutating: boolean; onClose: () => void; onActivate: (skill: UpdreamSkill) => void; onFavorite: (skill: UpdreamSkill) => void }) {
-    const injectedPrompt = skill ? renderSkillPrompt(skill) : "";
-
-    return (
-        <Modal open={Boolean(skill)} width={1080} footer={null} onCancel={onClose} destroyOnHidden title={skill?.name}>
-            {skill ? (
-                <div className="grid h-[min(720px,calc(100vh-168px))] min-h-0 gap-4 overflow-hidden lg:grid-cols-[320px_minmax(0,1fr)]">
-                    <aside className="thin-scrollbar min-h-0 overflow-y-auto rounded-2xl border border-stone-200 bg-stone-50 p-4 dark:border-stone-800 dark:bg-stone-900/60">
-                        <div className="overflow-hidden rounded-xl bg-stone-100 dark:bg-stone-900">{skill.cover_url ? <img src={skillImageUrl(skill.cover_url)} alt="" className="aspect-[16/10] w-full object-cover" /> : <SkillCoverFallback skill={skill} />}</div>
-                        <div className="mt-4 flex items-center gap-2">
-                            <Button className="flex-1" loading={mutating} type={skill.activated ? "default" : "primary"} icon={skill.activated ? <Check className="size-4" /> : <Zap className="size-4" />} onClick={() => onActivate(skill)}>
-                                {skill.activated ? "已激活" : "激活"}
-                            </Button>
-                            <Button loading={mutating} icon={<Heart className={`size-4 ${skill.liked ? "fill-current text-rose-500" : ""}`} />} onClick={() => onFavorite(skill)}>
-                                收藏
-                            </Button>
-                        </div>
-                        <div className="mt-4 grid grid-cols-2 gap-2">
-                            <Stat icon={<Flame className="size-4" />} label="热度" value={formatCount(skill.hot_score || 0)} />
-                            <Stat icon={<Zap className="size-4" />} label="使用" value={formatCount(skill.usage_count || 0)} />
-                            <Stat icon={<Heart className="size-4" />} label="收藏" value={formatCount(skill.like_count || 0)} />
-                            <Stat icon={<Star className="size-4" />} label="评分" value={skill.avg_rating ? `${skill.avg_rating.toFixed(1)} (${skill.rating_count || 0})` : "-"} />
-                        </div>
-                        <div className="mt-4 space-y-0 text-sm">
-                            <DetailRow label="dir" value={skill.dir} />
-                            <DetailRow label="icon_url" value={skill.icon_url || "-"} />
-                            <DetailRow label="version" value={`V${skill.version || "-"}`} />
-                            <DetailRow label="uploader_id" value={String(skill.uploader_id ?? "-")} />
-                            <DetailRow label="uploader_name" value={skill.uploader_name || "-"} />
-                            <DetailRow label="review_status" value={skill.review_status || "-"} />
-                            <DetailRow label="featured_label" value={skill.featured_label || "-"} />
-                            <DetailRow label="share_scope" value={skill.share_scope || "-"} />
-                            <DetailRow label="is_private" value={skill.is_private ? "true" : "false"} />
-                            <DetailRow label="ctime" value={formatDate(skill.ctime)} />
-                            <DetailRow label="mtime" value={formatDate(skill.mtime)} />
-                        </div>
-                    </aside>
-                    <section className="thin-scrollbar min-h-0 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-stone-950">
-                        {loading ? (
-                            <Skeleton active paragraph={{ rows: 14 }} />
-                        ) : (
-                            <div className="space-y-4">
-                                <DetailPanel icon={<ShieldCheck className="size-4 text-stone-500" />} title="简介">
-                                    <p className="text-sm leading-7 text-stone-600 dark:text-stone-300">{skill.description || "暂无简介"}</p>
-                                </DetailPanel>
-                                <DetailPanel icon={<Sparkles className="size-4 text-stone-500" />} title="详情文本">
-                                    <pre className="thin-scrollbar max-h-80 overflow-auto whitespace-pre-wrap rounded-xl bg-stone-50 p-4 text-sm leading-7 text-stone-700 dark:bg-stone-900 dark:text-stone-300">{skill.detail_text || skill.description || "暂无详情"}</pre>
-                                </DetailPanel>
-                                <DetailPanel icon={<Zap className="size-4 text-stone-500" />} title="画布引用注入内容">
-                                    <pre className="thin-scrollbar max-h-96 overflow-auto whitespace-pre-wrap rounded-xl bg-stone-50 p-4 text-sm leading-7 text-stone-700 dark:bg-stone-900 dark:text-stone-300">{injectedPrompt}</pre>
-                                </DetailPanel>
-                            </div>
-                        )}
-                    </section>
-                </div>
-            ) : null}
-        </Modal>
-    );
-}
-
-function DetailPanel({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
-    return (
-        <section>
-            <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-stone-900 dark:text-stone-100">
-                {icon}
-                {title}
-            </div>
-            {children}
-        </section>
     );
 }
 
 function SkillSkeleton() {
     return (
-        <CollectionGrid>
-            {Array.from({ length: 8 }).map((_, index) => (
-                <div key={index} className="app-collection-card p-3">
-                    <Skeleton.Image active className="!h-36 !w-full !rounded-md" />
-                    <Skeleton active paragraph={{ rows: 3 }} className="mt-4" />
-                </div>
+        <div className="skill-tile-grid" aria-busy="true" aria-label="正在加载技能">
+            {Array.from({ length: 8 }, (_, index) => (
+                <div key={index} className="skill-tile-skeleton" />
             ))}
-        </CollectionGrid>
-    );
-}
-
-function SkillCoverFallback({ skill }: { skill: UpdreamSkill }) {
-    return (
-        <div className="flex h-full min-h-40 w-full flex-col justify-between bg-stone-100 p-4 text-stone-900 dark:bg-stone-900 dark:text-stone-100">
-            <Sparkles className="size-6 text-stone-400" />
-            <div>
-                <div className="text-xs font-semibold uppercase text-stone-500">{skill.icon_url || "skill"}</div>
-                <div className="mt-1 line-clamp-2 text-lg font-semibold leading-6">{skill.name}</div>
-            </div>
         </div>
     );
-}
-
-function SkillIconLabel({ icon }: { icon?: string }) {
-    return (
-        <span className="inline-flex items-center gap-1 rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-stone-600 dark:bg-stone-800 dark:text-stone-300">
-            <Sparkles className="size-3" />
-            {icon || "skill"}
-        </span>
-    );
-}
-
-function Stat({ icon, label, value }: { icon: ReactNode; label: string; value: string }) {
-    return (
-        <div className="rounded-xl border border-stone-200 bg-white p-3 dark:border-stone-800 dark:bg-stone-950">
-            <div className="mb-2 text-stone-400">{icon}</div>
-            <div className="text-sm font-semibold text-stone-950 dark:text-stone-100">{value}</div>
-            <div className="mt-1 text-xs text-stone-500">{label}</div>
-        </div>
-    );
-}
-
-function DetailRow({ label, value }: { label: string; value: string }) {
-    return (
-        <div className="grid grid-cols-[104px_minmax(0,1fr)] gap-2 border-b border-stone-200 py-1.5 last:border-b-0 dark:border-stone-800">
-            <span className="text-xs text-stone-500">{label}</span>
-            <span className="truncate text-xs font-medium text-stone-800 dark:text-stone-200" title={value}>
-                {value}
-            </span>
-        </div>
-    );
-}
-
-function mergeSkill(current: UpdreamSkill, next: UpdreamSkill) {
-    return { ...current, ...next, detail_content: next.detail_content || current.detail_content };
-}
-
-function featuredLabel(label?: string) {
-    if (label === "rising") return "上升";
-    if (label === "new") return "新";
-    if (label === "featured") return "精选";
-    return label || "精选";
-}
-
-function formatCount(value: number) {
-    if (value >= 10000) return `${(value / 10000).toFixed(1)}w`;
-    if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
-    return String(value);
-}
-
-function formatDate(value?: string) {
-    if (!value) return "-";
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return value;
-    return date.toLocaleDateString("zh-CN");
 }

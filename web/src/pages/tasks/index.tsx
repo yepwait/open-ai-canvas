@@ -1,54 +1,235 @@
-import { App, Button, Empty, Form, Input, Modal, Segmented, Select, Space, Table, Typography } from "antd";
-import type { ColumnsType } from "antd/es/table";
-import { FileText, Plus, RefreshCw, RotateCcw, Search, X } from "lucide-react";
+import { CollectionToolbar } from "@/components/layout/collection-toolbar";
+import { agentCommandRef } from "@/lib/agent-page-controls";
+import { App, Button, Form, Input } from "antd";
+import { Switch } from "@/components/ui/base/switch";
+import { SegmentedControl } from "@/components/ui/base/segmented-control";
+import { AppModal } from "@/components/ui/product/app-modal";
+import { LayoutGrid, List, Plus } from "lucide-react";
+import { ListSearchInput } from "@/components/ui/base/list-search-input";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { useNavigate, useSearchParams } from "react-router";
+import { currentLocale, translate } from "@/i18n";
 
-import { ListToolbar, PageHeader, TableSurface, WorkspacePage } from "@/components/layout/workspace-page";
-import { CONTENT_MODERATION_ERROR_CODE, generationErrorMessage, isContentModerationError } from "@/lib/generation-error";
-import { formatTaskKind, operationOptions, statusLabel } from "@/lib/generation-task-display";
+import { MediaPreview } from "@/components/media-preview";
+import { PageHeader, PaginationBar, WorkspacePage } from "@/components/layout/workspace-page";
+import { WorkspaceNoResultsState, WorkspaceState } from "@/components/layout/workspace-state";
+import { CONTENT_MODERATION_ERROR_CODE, isContentModerationError } from "@/lib/generation-error";
+import { formatTaskKind, operationOptions } from "@/lib/generation-task-display";
+import { buildVideoOperationPrompt } from "@/lib/prompts";
+import { backendProviderConfig, logicalModelIDForConfig } from "@/services/api/generation-task";
 
-import { cancelGenerationTask, createAgentSession, createGenerationTask, listGenerationTasks, listTaskLogs, queryGenerationTask, retryGenerationTask, type CreateTaskInput, type GenerationTask, type TaskLog, type TaskStatus } from "@/services/api/task-center";
+import {
+    createGenerationTask,
+    listGenerationTasks,
+    listTaskLogs,
+    queryFailedVideoProviderTask,
+    queryGenerationTask,
+    retryGenerationTask,
+    recoverGenerationTaskMedia,
+    type CreateTaskInput,
+    type GenerationTask,
+    type TaskLog,
+} from "@/services/api/task-center";
 import { syncGenerationTaskToCanvasStore } from "@/lib/canvas/canvas-generation-task-sync";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
-import { resolveModelRequestConfig, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
+import { resolveModelRequestConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
+import { useUserStore } from "@/stores/use-user-store";
+import { listProjects, type ProjectSummary } from "@/services/api/projects";
+import { TaskDetailModal } from "./task-detail-modal";
+import { TaskGridCard } from "./task-grid-card";
+import { TaskGroupHeader, type TaskGroup } from "./task-group-header";
+import { TaskListRow } from "./task-list-row";
+import { formatModelName, getTaskCanvasContext, isTaskFailed, taskMediaKind } from "./task-shared";
+import { TaskStatusFilterBar, type TaskStatusFilter } from "./task-status-filter";
+import { Select } from "@/components/ui/base/select";
 
-const taskTableClassName = "app-data-table";
+import "./tasks-page.css";
+
+type TaskKindFilter = "all" | "text" | "image" | "video";
+type TaskViewMode = "list" | "grid";
+
+function preferenceKeys() {
+    const userId = useUserStore.getState().user?.id ?? "anon";
+    return { view: `task-center-view.${userId}`, group: `task-center-group.${userId}` };
+}
+
+function readTaskPreference(key: string, fallback: string): string {
+    try {
+        return window.localStorage.getItem(key) ?? fallback;
+    } catch (error) {
+        console.warn("读取任务中心偏好失败", error);
+        return fallback;
+    }
+}
+
+function writeTaskPreference(key: string, value: string): void {
+    try {
+        window.localStorage.setItem(key, value);
+    } catch (error) {
+        console.warn("保存任务中心偏好失败", error);
+    }
+}
+
+function taskStatusFilter(value: string | null): TaskStatusFilter {
+    return value === "failed" || value === "active" || value === "succeeded" ? value : "all";
+}
 
 export default function TasksPage() {
     const { message } = App.useApp();
+    const { t } = useTranslation();
+    const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const projects = useCanvasStore((state) => state.projects);
+    const shortDramaEnabled = useUserStore((state) => state.features.shortDramaEnabled);
+    const creditsEnabled = useUserStore((state) => state.features.creditsEnabled);
     const [form] = Form.useForm<CreateTaskInput & { operation: string }>();
-    const [tasks, setTasks] = useState<GenerationTask[]>([]);
+    const { view: viewPreferenceKey, group: groupPreferenceKey } = preferenceKeys();
+    const [domainProjects, setDomainProjects] = useState<ProjectSummary[]>([]);
     const [loading, setLoading] = useState(false);
     const [actingId, setActingId] = useState("");
     const [createOpen, setCreateOpen] = useState(false);
     const [creating, setCreating] = useState(false);
-    const [statusFilter, setStatusFilter] = useState<"all" | "active" | "succeeded" | "failed">("all");
+    const statusFilter = taskStatusFilter(searchParams.get("status"));
+    const setStatusFilter = (value: TaskStatusFilter) => {
+        const next = new URLSearchParams(searchParams);
+        next.set("status", value);
+        setSearchParams(next, { replace: true });
+    };
     const [keyword, setKeyword] = useState("");
     const [projectFilter, setProjectFilter] = useState("all");
+    const [kindFilter, setKindFilter] = useState<TaskKindFilter>("all");
+    const [modelFilter, setModelFilter] = useState("all");
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(20);
+    const [viewMode, setViewMode] = useState<TaskViewMode>(() => (readTaskPreference(viewPreferenceKey, "list") === "grid" ? "grid" : "list"));
+    const [groupEnabled, setGroupEnabled] = useState<boolean>(() => readTaskPreference(groupPreferenceKey, "0") === "1");
+    const [retryingGroup, setRetryingGroup] = useState("");
     const [detailTask, setDetailTask] = useState<GenerationTask | null>(null);
     const [detailLoading, setDetailLoading] = useState(false);
     const [taskLogs, setTaskLogs] = useState<TaskLog[]>([]);
     const [logsLoading, setLogsLoading] = useState(false);
+    const [mediaPreview, setMediaPreview] = useState<{ url: string; kind: "image" | "video"; title: string } | null>(null);
+    const [tasks, setTasks] = useState<GenerationTask[]>([]);
     const syncedCanvasTaskIdsRef = useRef(new Set<string>());
     const tasksRef = useRef<GenerationTask[]>([]);
+    const canvasById = useMemo(() => new Map(projects.map((project) => [project.id, project])), [projects]);
+    const domainProjectNameById = useMemo(() => new Map(domainProjects.map((item) => [item.project.id, item.project.name])), [domainProjects]);
+    const projectOptions = useMemo(
+        () =>
+            projects.map((project) => {
+                const projectName = project.projectId ? domainProjectNameById.get(project.projectId) : "";
+                return { label: projectName ? `${project.title || t("library.tasks.shared.untitledCanvas")} · ${projectName}` : project.title || t("library.tasks.shared.untitledCanvas"), value: project.id };
+            }),
+        [domainProjectNameById, projects, t],
+    );
+    const modelOptions = useMemo(() => Array.from(new Set(tasks.map((task) => formatModelName(effectiveConfig, task)).filter(Boolean))).sort((left, right) => left.localeCompare(right, currentLocale())), [effectiveConfig, tasks]);
+    const filteredTasks = useMemo(
+        () =>
+            tasks
+                .filter((task) => {
+                    if (statusFilter === "all") return true;
+                    // 非终态一律视作进行中：后端可能出现枚举之外的中间态（如 Agent 控制面超时任务），
+                    // 按白名单匹配会让这些任务既不在任何 tab 里、总数也对不上。
+                    if (statusFilter === "active") return task.status !== "succeeded" && task.status !== "failed" && task.status !== "cancelled";
+                    if (statusFilter === "failed") return task.status === "failed" || task.status === "cancelled";
+                    if (statusFilter === "succeeded") return task.status === "succeeded";
+                    return false;
+                })
+                .filter((task) => {
+                    if (projectFilter !== "all" && task.projectId !== projectFilter) return false;
+                    if (kindFilter !== "all" && taskMediaKind(task) !== kindFilter) return false;
+                    if (modelFilter !== "all" && formatModelName(effectiveConfig, task) !== modelFilter) return false;
+                    const query = keyword.trim().toLowerCase();
+                    const context = getTaskCanvasContext(task, canvasById, domainProjectNameById);
+                    return !query || `${task.prompt} ${task.model || ""} ${formatTaskKind(task)} ${context.canvasName} ${context.projectName}`.toLowerCase().includes(query);
+                }),
+        [canvasById, domainProjectNameById, effectiveConfig, keyword, kindFilter, modelFilter, projectFilter, statusFilter, tasks],
+    );
+    const visibleTasks = useMemo(() => filteredTasks.slice((page - 1) * pageSize, page * pageSize), [filteredTasks, page, pageSize]);
+    const taskStats = useMemo(() => {
+        let today = 0;
+        let active = 0;
+        let succeeded = 0;
+        let failed = 0;
+        const now = new Date();
+        for (const task of tasks) {
+            if (task.createdAt) {
+                const created = new Date(task.createdAt);
+                if (!Number.isNaN(created.getTime()) && created.getFullYear() === now.getFullYear() && created.getMonth() === now.getMonth() && created.getDate() === now.getDate()) today += 1;
+            }
+            // 与筛选保持一致：非终态（含未知中间态）都计入「进行中」，保证各 tab 之和等于总数。
+            if (task.status === "succeeded") succeeded += 1;
+            else if (task.status === "failed" || task.status === "cancelled") failed += 1;
+            else active += 1;
+        }
+        return { total: tasks.length, today, active, succeeded, failed };
+    }, [tasks]);
+    const groupingActive = viewMode === "list" && groupEnabled;
+    const visibleTaskGroups = useMemo(() => (groupingActive ? groupTasksByCanvas(filteredTasks, canvasById, domainProjectNameById) : []), [canvasById, domainProjectNameById, filteredTasks, groupingActive]);
 
-    const projectTitleById = useMemo(() => new Map(projects.map((project) => [project.id, project.title || "未命名画布"])), [projects]);
-    const projectOptions = useMemo(() => projects.map((project) => ({ label: project.title || "未命名画布", value: project.id })), [projects]);
-    const filteredTasks = useMemo(() => tasks.filter((task) => {
-        if (statusFilter === "active") return task.status === "queued" || task.status === "running";
-        if (statusFilter === "failed") return task.status === "failed" || task.status === "cancelled";
-        if (statusFilter === "succeeded") return task.status === "succeeded";
-        return true;
-    }).filter((task) => {
-        if (projectFilter !== "all" && task.projectId !== projectFilter) return false;
-        const query = keyword.trim().toLowerCase();
-        return !query || `${task.prompt} ${task.model || ""} ${formatTaskKind(task)} ${getCanvasTitle(task, projectTitleById)}`.toLowerCase().includes(query);
-    }), [keyword, projectFilter, projectTitleById, statusFilter, tasks]);
+    const changeViewMode = (mode: TaskViewMode) => {
+        setViewMode(mode);
+        writeTaskPreference(viewPreferenceKey, mode);
+    };
+
+    const changeGroupEnabled = (enabled: boolean) => {
+        setGroupEnabled(enabled);
+        writeTaskPreference(groupPreferenceKey, enabled ? "1" : "0");
+    };
+
+    const retryGroupTasks = async (key: string, items: GenerationTask[]) => {
+        const retryable = items.filter((task) => isTaskFailed(task) && task.errorCode !== CONTENT_MODERATION_ERROR_CODE && !isContentModerationError(task.error));
+        if (!retryable.length) return;
+        setRetryingGroup(key);
+        try {
+            for (const task of retryable) {
+                await runAction(task.id);
+            }
+        } finally {
+            setRetryingGroup("");
+        }
+    };
+
+    const renderTaskRow = (task: GenerationTask) => (
+        <TaskListRow
+            key={task.id}
+            task={task}
+            canvasById={canvasById}
+            projectNameById={domainProjectNameById}
+            effectiveConfig={effectiveConfig}
+            creditsEnabled={creditsEnabled}
+            actingId={actingId}
+            onOpen={() => void openTaskDetail(task)}
+            onRetry={() => void runAction(task.id)}
+            onPreview={() => task.previewUrl && setMediaPreview({ url: task.previewUrl, kind: task.previewKind === "video" ? "video" : "image", title: task.prompt || formatTaskKind(task) })}
+        />
+    );
+
+    const renderTaskGridCard = (task: GenerationTask) => <TaskGridCard key={task.id} task={task} effectiveConfig={effectiveConfig} actingId={actingId} onOpen={() => void openTaskDetail(task)} onRetry={() => void runAction(task.id)} />;
+
+    useEffect(() => {
+        if (!shortDramaEnabled) {
+            setDomainProjects([]);
+            return;
+        }
+        let cancelled = false;
+        void listProjects()
+            .then((result) => {
+                if (!cancelled) setDomainProjects(result.projects);
+            })
+            .catch((error) => {
+                if (cancelled) return;
+                // 领域项目只是任务页的辅助筛选数据；读取失败不能阻断任务列表，但必须清空旧快照并留下可检索的诊断。
+                setDomainProjects([]);
+                console.warn("加载任务关联项目失败，已禁用本次项目筛选", error);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [shortDramaEnabled]);
 
     useEffect(() => {
         const maxPage = Math.max(1, Math.ceil(filteredTasks.length / pageSize));
@@ -77,20 +258,23 @@ export default function TasksPage() {
         );
     }, []);
 
-    const loadTasks = useCallback(async (showLoading = false) => {
-        if (showLoading) setLoading(true);
-        try {
-            const next = await listGenerationTasks();
-            setTasks((current) => reconcileTaskSummaries(current, next));
-            void syncCompletedCanvasTasks(next);
-            return next;
-        } catch (error) {
-            if (showLoading) message.error(error instanceof Error ? error.message : "任务加载失败");
-            return undefined;
-        } finally {
-            if (showLoading) setLoading(false);
-        }
-    }, [message, syncCompletedCanvasTasks]);
+    const loadTasks = useCallback(
+        async (showLoading = false) => {
+            if (showLoading) setLoading(true);
+            try {
+                const next = await listGenerationTasks();
+                setTasks((current) => reconcileTaskSummaries(current, next));
+                void syncCompletedCanvasTasks(next);
+                return next;
+            } catch (error) {
+                if (showLoading) message.error(error instanceof Error ? error.message : t("library.tasks.page.loadFailed"));
+                return undefined;
+            } finally {
+                if (showLoading) setLoading(false);
+            }
+        },
+        [message, syncCompletedCanvasTasks, t],
+    );
 
     const openTaskDetail = useCallback(
         async (task: GenerationTask) => {
@@ -102,15 +286,14 @@ export default function TasksPage() {
                 const [detail, logs] = await Promise.all([queryGenerationTask(task.id), listTaskLogs(task.id)]);
                 setDetailTask(detail);
                 setTaskLogs(logs);
-                if (await syncGenerationTaskToCanvasStore(detail)) message.success("已同步到画布");
             } catch (error) {
-                message.error(error instanceof Error ? error.message : "任务详情加载失败");
+                message.error(error instanceof Error ? error.message : t("library.tasks.page.detailLoadFailed"));
             } finally {
                 setDetailLoading(false);
                 setLogsLoading(false);
             }
         },
-        [message],
+        [message, t],
     );
 
     useEffect(() => {
@@ -141,14 +324,42 @@ export default function TasksPage() {
         };
     }, [loadTasks]);
 
-    const runAction = async (id: string, action: "retry" | "cancel") => {
+    const runAction = async (id: string) => {
         setActingId(id);
         try {
-            const next = action === "retry" ? await retryGenerationTask(id) : await cancelGenerationTask(id);
+            const currentTask = await queryGenerationTask(id);
+            const savingMedia = Boolean(currentTask.mediaStage);
+            const next = currentTask.status === "queued" || currentTask.status === "running" || currentTask.status === "succeeded" ? currentTask : savingMedia ? await recoverGenerationTaskMedia(id) : await retryGenerationTask(id);
             setTasks((items) => items.map((item) => (item.id === id ? next : item)));
-            message.success(action === "retry" ? "任务已重新入队" : "任务已取消");
+            setDetailTask((current) => (current?.id === id ? { ...current, ...next } : current));
+            setStatusFilter("active");
+            setPage(1);
+            message.success(next.status === "succeeded" ? t("library.tasks.page.taskCompleted") : savingMedia ? t("library.tasks.page.recoveringMedia") : t("library.tasks.page.taskQueued"));
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "操作失败");
+            message.error(error instanceof Error ? error.message : t("library.tasks.page.actionFailed"));
+        } finally {
+            setActingId("");
+        }
+    };
+
+    const queryProviderTask = async (task: GenerationTask) => {
+        setActingId(task.id);
+        try {
+            const result = await queryFailedVideoProviderTask(task.id);
+            if (!result.recovered) {
+                setTaskLogs(await listTaskLogs(task.id));
+                message.info(result.providerStatus ? t("library.tasks.page.upstreamPendingWithStatus", { status: result.providerStatus }) : t("library.tasks.page.upstreamPending"));
+                return;
+            }
+            setDetailTask(result.task);
+            setTasks((items) => items.map((item) => (item.id === task.id ? { ...item, ...result.task } : item)));
+            setTaskLogs(await listTaskLogs(task.id));
+            await syncGenerationTaskToCanvasStore(result.task);
+            void loadTasks(false);
+            if (result.billingSettled) message.success(t("library.tasks.page.upstreamRecoveredSettled"));
+            else message.warning(t("library.tasks.page.upstreamRecoveredUnsettled"));
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : t("library.tasks.page.upstreamQueryFailed"));
         } finally {
             setActingId("");
         }
@@ -158,19 +369,10 @@ export default function TasksPage() {
         const values = await form.validateFields();
         setCreating(true);
         try {
-            if (values.operation === "agent_session") {
-                const textModel = values.model?.trim() || effectiveConfig.textModel || effectiveConfig.model;
-                if (!isAiConfigReady(effectiveConfig, textModel)) {
-                    message.error("请先在设置里配置可用的文本模型、Base URL 和 API Key");
-                    return;
-                }
-                const requestConfig = resolveModelRequestConfig(effectiveConfig, textModel);
-                const detail = await createAgentSession({ projectId: values.projectId, prompt: values.prompt, config: backendProviderConfig(requestConfig) });
-                setTasks((items) => [...detail.tasks, ...items]);
-            } else {
+            {
                 const videoModel = values.model?.trim() || effectiveConfig.videoModel || effectiveConfig.model;
                 if (values.operation !== "compare_versions" && !isAiConfigReady(effectiveConfig, videoModel)) {
-                    message.error("请先在设置里配置可用的视频模型、Base URL 和 API Key");
+                    message.error(t("library.tasks.page.videoModelMissing"));
                     return;
                 }
                 const requestConfig = resolveModelRequestConfig(effectiveConfig, videoModel);
@@ -181,333 +383,317 @@ export default function TasksPage() {
                     prompt: values.prompt,
                     provider: values.operation === "compare_versions" ? "internal-agent" : "openai-compatible",
                     model: values.operation === "compare_versions" ? "version-router" : requestConfig.model,
+                    ...(values.operation !== "compare_versions" && logicalModelIDForConfig(requestConfig) ? { logicalModelId: logicalModelIDForConfig(requestConfig) } : {}),
                     input: {
                         source: "tasks-page",
                         mode: values.operation === "compare_versions" ? "workflow" : "video",
-                        prompt: buildVideoOperationPrompt(values.operation, values.prompt),
+                        prompt: buildVideoOperationPrompt(values.operation, values.prompt, operationOptions.find((item) => item.value === values.operation)?.label || "其他视频操作"),
                         config: values.operation === "compare_versions" ? undefined : backendProviderConfig(requestConfig),
                         metadata: { videoEditOperation: values.operation },
                     },
                 });
                 setTasks((items) => [task, ...items]);
             }
+            setStatusFilter("active");
+            setPage(1);
             setCreateOpen(false);
             form.resetFields();
-            message.success("任务已创建");
+            message.success(t("library.tasks.page.created"));
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "任务创建失败");
+            message.error(error instanceof Error ? error.message : t("library.tasks.page.createFailed"));
         } finally {
             setCreating(false);
         }
     };
 
-    const columns = useMemo<ColumnsType<GenerationTask>>(
-        () => [
-            {
-                title: "任务",
-                dataIndex: "prompt",
-                width: 420,
-                render: (prompt, task) => (
-                    <div className="min-w-0 space-y-1 overflow-hidden">
-                        <div title={prompt} className="line-clamp-2 max-w-full break-words text-sm font-medium leading-5 text-stone-950 dark:text-stone-100">
-                            {prompt}
-                        </div>
-                        <Typography.Text className="block !text-xs !text-stone-500 dark:!text-stone-400">
-                            {formatTaskKind(task)}
-                        </Typography.Text>
-                    </div>
-                ),
-            },
-            {
-                title: "画布名称",
-                width: 180,
-                render: (_, task) => {
-                    const name = getCanvasTitle(task, projectTitleById);
-                    return (
-                        <Typography.Text ellipsis className={task.projectId ? "block max-w-[160px] !text-stone-700 dark:!text-stone-200" : "block max-w-[160px] !text-stone-400 dark:!text-stone-500"}>
-                            {name}
-                        </Typography.Text>
-                    );
-                },
-            },
-            {
-                title: "状态",
-                width: 160,
-                render: (_, task) => (
-                    <div className="min-w-0">
-                        <span className={`inline-flex h-7 items-center rounded-md border px-2.5 text-xs font-medium ${statusBadgeClassName(task.status)}`}>{statusLabel[task.status]}</span>
-                        <div className="mt-1 truncate text-[10px] text-stone-500 dark:text-stone-400" title={task.stage || statusLabel[task.status]}>{task.stage || statusLabel[task.status]}{typeof task.progress === "number" ? ` · ${task.progress}%` : ""}</div>
-                    </div>
-                ),
-            },
-            {
-                title: "模型",
-                width: 190,
-                render: (_, task) => (
-                    <Typography.Text ellipsis className="block max-w-[170px] !text-stone-700 dark:!text-stone-200">
-                        {formatModelName(task)}
-                    </Typography.Text>
-                ),
-            },
-            {
-                title: "尝试",
-                dataIndex: "attempts",
-                width: 90,
-                render: (attempts: number) => <span className="text-stone-500 dark:text-stone-400">第 {attempts || 1} 次</span>,
-            },
-            {
-                title: "创建时间",
-                dataIndex: "createdAt",
-                width: 190,
-                render: (value) => <span className="text-stone-500 dark:text-stone-400">{formatDate(value)}</span>,
-            },
-            {
-                title: "操作",
-                width: 140,
-                render: (_, task) => (
-                    <Space size={2}>
-                        <Button type="text" size="small" title="查看详情" className="!text-stone-500 hover:!text-stone-950 dark:!text-stone-400 dark:hover:!text-white" icon={<FileText className="size-3.5" />} onClick={() => openTaskDetail(task)} />
-                        <Button type="text" size="small" title={task.errorCode === CONTENT_MODERATION_ERROR_CODE || isContentModerationError(task.error) ? "内容审核未通过，请修改提示词后新建任务" : "重新生成"} className="!text-stone-500 hover:!text-stone-950 dark:!text-stone-400 dark:hover:!text-white" icon={<RotateCcw className="size-3.5" />} loading={actingId === task.id} disabled={(task.status !== "failed" && task.status !== "cancelled") || task.errorCode === CONTENT_MODERATION_ERROR_CODE || isContentModerationError(task.error)} onClick={() => runAction(task.id, "retry")} />
-                        <Button type="text" size="small" title="取消任务" className="!text-stone-500 hover:!text-red-600 dark:!text-stone-400 dark:hover:!text-red-300" danger icon={<X className="size-3.5" />} loading={actingId === task.id} disabled={task.status === "succeeded" || task.status === "cancelled"} onClick={() => runAction(task.id, "cancel")} />
-                    </Space>
-                ),
-            },
-        ],
-        [actingId, openTaskDetail, projectTitleById],
+    const detailContext = detailTask ? getTaskCanvasContext(detailTask, canvasById, domainProjectNameById) : null;
+    // 搜索或筛选（不含状态）把已有任务全部过滤掉时显示「无结果」，而不是「还没有任务」。
+    const searchOrFilterActive = Boolean(keyword.trim() || projectFilter !== "all" || kindFilter !== "all" || modelFilter !== "all");
+    const filtersActive = searchOrFilterActive || statusFilter !== "all";
+    const resetFilters = () => {
+        setKeyword("");
+        setProjectFilter("all");
+        setKindFilter("all");
+        setModelFilter("all");
+        setStatusFilter("all");
+        setPage(1);
+    };
+    const renderTaskList = (items: GenerationTask[]) => (
+        <div className="task-center-list" data-billing={creditsEnabled || undefined}>
+            {items.map(renderTaskRow)}
+        </div>
     );
 
     return (
         <>
-            <WorkspacePage grid>
-                <PageHeader
-                    title="任务中心"
-                    description="查看生成进度、结果和失败原因。"
-                    meta={<span className="text-xs text-foreground/45">{filteredTasks.length} 个任务{loading ? " · 正在同步" : ""}</span>}
-                    actions={(
-                        <>
-                            <Button icon={<RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />} onClick={() => void loadTasks(true)}>刷新</Button>
-                            <Button type="primary" icon={<Plus className="size-3.5" />} onClick={() => setCreateOpen(true)}>新建任务</Button>
-                        </>
-                    )}
-                />
-                <ListToolbar active={Boolean(keyword || projectFilter !== "all" || statusFilter !== "all")} onReset={() => { setKeyword(""); setProjectFilter("all"); setStatusFilter("all"); setPage(1); }}>
-                    <Input allowClear className="w-full sm:w-80" prefix={<Search className="size-4 text-foreground/40" />} value={keyword} placeholder="搜索指令、模型、类型或画布" onChange={(event) => { setKeyword(event.target.value); setPage(1); }} />
-                    <Select className="w-44" value={projectFilter} onChange={(value) => { setProjectFilter(value); setPage(1); }} options={[{ label: "全部画布", value: "all" }, ...projectOptions]} />
-                    <Segmented
-                        size="small"
-                        value={statusFilter}
-                        onChange={(value) => { setStatusFilter(value as typeof statusFilter); setPage(1); }}
-                        options={[
-                            { label: `全部 ${tasks.length}`, value: "all" },
-                            { label: `进行中 ${tasks.filter((task) => task.status === "queued" || task.status === "running").length}`, value: "active" },
-                            { label: `已完成 ${tasks.filter((task) => task.status === "succeeded").length}`, value: "succeeded" },
-                            { label: `异常 ${tasks.filter((task) => task.status === "failed" || task.status === "cancelled").length}`, value: "failed" },
-                        ]}
+            <WorkspacePage grid className="library-page task-center-page">
+                <div className="studio-band">
+                    <PageHeader
+                        title={t("library.tasks.page.title")}
+                        description={t("library.tasks.page.description")}
+                        meta={
+                            <span className="app-projects-header-meta">
+                                {t("library.tasks.page.taskCount", { count: taskStats.total })} · {t("library.tasks.filter.today")} {taskStats.today}
+                            </span>
+                        }
+                        actions={
+                            <Button ref={agentCommandRef("taskForm")} type="primary" icon={<Plus className="size-3.5" />} onClick={() => setCreateOpen(true)}>
+                                {t("library.tasks.page.newTask")}
+                            </Button>
+                        }
                     />
-                </ListToolbar>
-
-                <TableSurface>
-                    <Table
-                        rowKey="id"
-                        size="middle"
-                        className={taskTableClassName}
-                        columns={columns}
-                        dataSource={filteredTasks}
-                        loading={loading}
-                        rowClassName={() => "align-top"}
-                        tableLayout="fixed"
-                        pagination={{ current: page, pageSize, total: filteredTasks.length, showSizeChanger: true, pageSizeOptions: [20, 50, 100], showTotal: (total, range) => `${range[0]}-${range[1]} / 共 ${total} 个任务`, onChange: (nextPage, nextPageSize) => { setPage(nextPageSize !== pageSize ? 1 : nextPage); setPageSize(nextPageSize); } }}
-                        scroll={{ x: 1320 }}
-                        locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<span className="text-stone-500 dark:text-stone-400">暂无任务</span>} className="py-12" /> }}
-                    />
-                </TableSurface>
-            </WorkspacePage>
-            <Modal title="新建异步生成任务" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={submitTask} confirmLoading={creating} okText="创建任务">
-                <Form form={form} layout="vertical" initialValues={{ operation: "agent_session" }}>
-                    <Form.Item name="operation" label="任务类型" rules={[{ required: true, message: "请选择任务类型" }]}>
-                        <Select options={operationOptions} />
-                    </Form.Item>
-                    <Form.Item name="prompt" label="创作指令" rules={[{ required: true, message: "请输入创作指令" }]}>
-                        <Input.TextArea rows={5} placeholder="描述短剧、MV、TVC 或要执行的视频编辑操作" />
-                    </Form.Item>
-                    <Form.Item name="projectId" label="绑定画布">
-                        <Select allowClear showSearch optionFilterProp="label" options={projectOptions} placeholder={projectOptions.length ? "可选，选择要绑定的画布" : "暂无本地画布"} />
-                    </Form.Item>
-                    <Form.Item name="model" label="目标模型">
-                        <Input placeholder="可选，例如 seedance、kling、wan、nano-banana" />
-                    </Form.Item>
-                </Form>
-            </Modal>
-            <Modal title="任务详情" open={Boolean(detailTask)} onCancel={() => setDetailTask(null)} footer={null} width={820}>
-                {detailTask ? (
-                    <div className="space-y-4">
-                        <div className="grid gap-3 text-sm md:grid-cols-2">
-                            <InfoItem label="状态" value={statusLabel[detailTask.status]} />
-                            <InfoItem label="画布名称" value={getCanvasTitle(detailTask, projectTitleById)} />
-                            <InfoItem label="任务类型" value={formatTaskKind(detailTask)} />
-                            <InfoItem label="模型" value={formatModelName(detailTask)} />
-                            <InfoItem label="尝试次数" value={`第 ${detailTask.attempts || 1} 次`} />
-                            <InfoItem label="创建时间" value={formatDate(detailTask.createdAt)} />
-                        </div>
-                        {detailTask.error ? <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded-lg bg-red-50 p-3 text-xs text-red-700">{generationErrorMessage(detailTask.error)}</pre> : null}
-                        <TaskResultMedia value={detailTask.resultJson} taskType={detailTask.type} />
-                        <DetailBlock title="输入" value={detailLoading ? "详情加载中..." : formatTaskJson(detailTask.inputJson)} />
-                        <DetailBlock title="结果" value={detailLoading ? "详情加载中..." : formatTaskJson(detailTask.resultJson)} />
-                        <div>
-                            <Typography.Text strong>日志</Typography.Text>
-                            <div className="mt-2 max-h-60 overflow-auto rounded-lg bg-slate-950 p-3 text-xs text-slate-100">
-                                {logsLoading ? "日志加载中..." : taskLogs.length ? taskLogs.map((log) => `[${new Date(log.createdAt).toLocaleString()}] ${log.level.toUpperCase()} ${log.message}${log.payload ? `\n${generationErrorMessage(log.payload)}` : ""}`).join("\n\n") : "暂无日志"}
-                            </div>
+                    {/* 第一行：状态切换和视图；第二行：搜索与筛选。分两行排，窄屏不会把控件挤成一团。 */}
+                    <div className="task-center-statusbar">
+                        <TaskStatusFilterBar
+                            stats={taskStats}
+                            value={statusFilter}
+                            onChange={(value) => {
+                                setStatusFilter(value);
+                                setPage(1);
+                            }}
+                        />
+                        <div className="task-center-view-controls">
+                            {viewMode === "list" ? (
+                                <label className="task-center-group-toggle">
+                                    <Switch size="sm" checked={groupEnabled} onChange={changeGroupEnabled} />
+                                    <span>{t("library.tasks.page.groupByCanvas")}</span>
+                                </label>
+                            ) : null}
+                            <SegmentedControl<TaskViewMode>
+                                ariaLabel={t("library.tasks.page.viewMode")}
+                                size="sm"
+                                value={viewMode}
+                                options={[
+                                    { value: "list", icon: <List className="size-3.5" />, title: t("library.tasks.page.listView") },
+                                    { value: "grid", icon: <LayoutGrid className="size-3.5" />, title: t("library.tasks.page.gridView") },
+                                ]}
+                                onChange={changeViewMode}
+                            />
                         </div>
                     </div>
+                    <CollectionToolbar active={filtersActive} onReset={resetFilters}>
+                        <ListSearchInput
+                            id="task-search"
+                            name="taskSearch"
+                            className="app-list-search task-center-search"
+                            aria-label={t("library.tasks.page.searchPlaceholder")}
+                            value={keyword}
+                            placeholder={t("library.tasks.page.searchPlaceholder")}
+                            onValueChange={(value) => {
+                                setKeyword(value);
+                                setPage(1);
+                            }}
+                        />
+                        <Select
+                            className="task-center-filter is-wide"
+                            value={projectFilter}
+                            onChange={(value) => {
+                                setProjectFilter(value);
+                                setPage(1);
+                            }}
+                            options={[{ label: t("library.tasks.page.allCanvases"), value: "all" }, ...projectOptions]}
+                        />
+                        <Select
+                            className="task-center-filter"
+                            value={kindFilter}
+                            onChange={(value) => {
+                                setKindFilter(value as TaskKindFilter);
+                                setPage(1);
+                            }}
+                            options={[
+                                { label: t("library.tasks.page.allKinds"), value: "all" },
+                                { label: t("library.tasks.page.kindText"), value: "text" },
+                                { label: t("library.tasks.page.kindImage"), value: "image" },
+                                { label: t("library.tasks.page.kindVideo"), value: "video" },
+                            ]}
+                        />
+                        <Select
+                            className="task-center-filter is-wide"
+                            value={modelFilter}
+                            onChange={(value) => {
+                                setModelFilter(value);
+                                setPage(1);
+                            }}
+                            options={[{ label: t("library.tasks.page.allModels"), value: "all" }, ...modelOptions.map((model) => ({ label: model, value: model }))]}
+                        />
+                    </CollectionToolbar>
+                </div>
+
+                <div className="collection-content task-center-content">
+                    {loading && !tasks.length ? (
+                        <TaskCenterSkeleton viewMode={viewMode} label={t("library.tasks.page.loading")} />
+                    ) : visibleTasks.length ? (
+                        viewMode === "grid" ? (
+                            <div className="task-center-grid">{visibleTasks.map(renderTaskGridCard)}</div>
+                        ) : groupingActive ? (
+                            <div className="task-center-groups">
+                                {visibleTaskGroups.map((group) => (
+                                    <section key={group.key} className="task-center-group">
+                                        <TaskGroupHeader group={group} retrying={retryingGroup === group.key} onRetryFailed={() => void retryGroupTasks(group.key, group.tasks)} />
+                                        {renderTaskList(group.tasks)}
+                                    </section>
+                                ))}
+                            </div>
+                        ) : (
+                            renderTaskList(visibleTasks)
+                        )
+                    ) : tasks.length && searchOrFilterActive ? (
+                        <WorkspaceNoResultsState compact query={keyword} onClear={resetFilters} />
+                    ) : (
+                        <WorkspaceState
+                            compact
+                            title={taskEmptyState(statusFilter).title}
+                            description={taskEmptyState(statusFilter).description}
+                            action={
+                                <Button className="library-primary-action" type="primary" icon={<Plus className="size-3.5" />} onClick={() => setCreateOpen(true)}>
+                                    {t("library.tasks.page.newTask")}
+                                </Button>
+                            }
+                        />
+                    )}
+                    {!groupingActive ? (
+                        <PaginationBar
+                            current={page}
+                            pageSize={pageSize}
+                            total={filteredTasks.length}
+                            pageSizeOptions={[20, 50, 100]}
+                            onChange={(nextPage, nextPageSize) => {
+                                setPage(nextPageSize !== pageSize ? 1 : nextPage);
+                                setPageSize(nextPageSize);
+                            }}
+                        />
+                    ) : null}
+                </div>
+            </WorkspacePage>
+            <AppModal className="library-modal" title={t("library.tasks.create.title")} open={createOpen} onCancel={() => setCreateOpen(false)} onOk={submitTask} confirmLoading={creating} okText={t("library.tasks.create.submit")} destroyOnHidden={false}>
+                <Form form={form} layout="vertical" initialValues={{ operation: "text_to_video" }}>
+                    <Form.Item name="operation" label={t("library.tasks.create.operation")} rules={[{ required: true, message: t("library.tasks.create.operationRequired") }]}>
+                        <Select options={operationOptions} />
+                    </Form.Item>
+                    <Form.Item name="prompt" label={t("library.tasks.create.prompt")} rules={[{ required: true, message: t("library.tasks.create.promptRequired") }]}>
+                        <Input.TextArea rows={5} placeholder={t("library.tasks.create.promptPlaceholder")} />
+                    </Form.Item>
+                    <Form.Item name="projectId" label={t("library.tasks.create.canvas")}>
+                        <Select allowClear showSearch optionFilterProp="label" options={projectOptions} placeholder={projectOptions.length ? t("library.tasks.create.canvasPlaceholder") : t("library.tasks.create.noCanvas")} />
+                    </Form.Item>
+                    <Form.Item name="model" label={t("library.tasks.create.model")}>
+                        <Input placeholder={t("library.tasks.create.modelPlaceholder")} />
+                    </Form.Item>
+                </Form>
+            </AppModal>
+            <TaskDetailModal
+                task={detailTask}
+                loading={detailLoading}
+                logs={taskLogs}
+                logsLoading={logsLoading}
+                actingId={actingId}
+                canvasName={detailContext ? (detailContext.projectName ? `${detailContext.canvasName} · ${detailContext.projectName}` : detailContext.canvasName) : ""}
+                modelName={detailTask ? formatModelName(effectiveConfig, detailTask) : ""}
+                creditsEnabled={creditsEnabled}
+                onClose={() => setDetailTask(null)}
+                onRetry={(task) => void runAction(task.id)}
+                onQueryProvider={(task) => void queryProviderTask(task)}
+                onExportDiagnostics={(task) => navigate(`/settings?section=diagnostics&taskId=${encodeURIComponent(task.id)}${task.projectId ? `&projectId=${encodeURIComponent(task.projectId)}` : ""}`)}
+                onPreviewMedia={setMediaPreview}
+            />
+            <AppModal
+                title={<span className="block truncate pr-8">{mediaPreview?.title || t("library.tasks.detail.previewTitle")}</span>}
+                open={Boolean(mediaPreview)}
+                onCancel={() => setMediaPreview(null)}
+                footer={null}
+                centered
+                width="min(1040px, calc(100vw - 32px))"
+                className="library-modal task-center-preview-modal"
+            >
+                {mediaPreview ? (
+                    <MediaPreview
+                        src={mediaPreview.url}
+                        kind={mediaPreview.kind}
+                        alt={mediaPreview.title}
+                        controls={mediaPreview.kind === "video"}
+                        className="max-h-[76vh] w-full bg-black object-contain"
+                        fallbackClassName="task-center-preview-unavailable"
+                    />
                 ) : null}
-            </Modal>
+            </AppModal>
         </>
     );
 }
 
+/** 首次读取的占位：列表模式给行骨架，网格模式给卡片骨架，切换后形状一致不跳。 */
+function TaskCenterSkeleton({ viewMode, label }: { viewMode: TaskViewMode; label: string }) {
+    if (viewMode === "grid") {
+        return (
+            <div className="task-center-grid" aria-busy="true" aria-label={label}>
+                {Array.from({ length: 8 }, (_, index) => (
+                    <div key={index} className="task-center-card is-skeleton" aria-hidden="true">
+                        <div className="task-center-card-media" />
+                        <div className="task-center-card-body">
+                            <span className="task-center-skeleton-line" />
+                            <span className="task-center-skeleton-line is-sm" />
+                        </div>
+                    </div>
+                ))}
+            </div>
+        );
+    }
+    return (
+        <div className="task-center-list" aria-busy="true" aria-label={label}>
+            {Array.from({ length: 6 }, (_, index) => (
+                <div key={index} className="task-center-row is-skeleton" aria-hidden="true">
+                    <span className="task-center-thumb" />
+                    <div className="task-center-row-main">
+                        <span className="task-center-skeleton-line" />
+                        <span className="task-center-skeleton-line is-sm" />
+                    </div>
+                </div>
+            ))}
+        </div>
+    );
+}
+
 function reconcileTaskSummaries(current: GenerationTask[], next: GenerationTask[]) {
-    if (current.length !== next.length) return next;
+    if (current.length === 0) return next;
     const currentById = new Map(current.map((task) => [task.id, task]));
     let changed = false;
     const reconciled = next.map((task) => {
         const previous = currentById.get(task.id);
-        if (previous?.updatedAt === task.updatedAt) return previous;
+        if (
+            previous?.updatedAt === task.updatedAt &&
+            previous.previewUrl === task.previewUrl &&
+            previous.previewPosterUrl === task.previewPosterUrl &&
+            previous.billing?.status === task.billing?.status &&
+            previous.billing?.amountMicrocredits === task.billing?.amountMicrocredits &&
+            previous.billing?.chargedMicrocredits === task.billing?.chargedMicrocredits &&
+            previous.billing?.refundedMicrocredits === task.billing?.refundedMicrocredits
+        )
+            return previous;
         changed = true;
         return task;
     });
     return changed ? reconciled : current;
 }
 
-function TaskResultMedia({ value, taskType }: { value?: string; taskType: string }) {
-    const urls = resultMediaUrls(value);
-    if (!urls.length) return null;
-    return (
-        <div>
-            <Typography.Text strong>生成结果</Typography.Text>
-            <div className="mt-2 grid max-h-[360px] grid-cols-2 gap-2 overflow-auto rounded-lg bg-stone-950 p-2 md:grid-cols-3">
-                {urls.map((url, index) => isVideoResult(url, taskType)
-                    ? <video key={`${url}-${index}`} src={url} className="aspect-video w-full rounded-md bg-black object-contain" controls preload="metadata" />
-                    : <img key={`${url}-${index}`} src={url} alt={`生成结果 ${index + 1}`} className="aspect-square w-full rounded-md bg-black object-contain" />)}
-            </div>
-        </div>
-    );
-}
-
-function resultMediaUrls(value?: string) {
-    if (!value) return [];
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(value);
-    } catch {
-        parsed = value;
-    }
-    const urls: string[] = [];
-    const visit = (item: unknown, key = "") => {
-        if (typeof item === "string") {
-            const isInlineMedia = /^(data:image\/|data:video\/)/.test(item);
-            const isMediaPath = /\.(png|jpe?g|webp|gif|avif|mp4|webm|mov)(?:$|\?)/i.test(item);
-            const isNamedMediaUrl = /^(https?:|blob:)/.test(item) && /(url|image|video|result|output|media)/i.test(key);
-            if ((isInlineMedia || isMediaPath || isNamedMediaUrl) && !urls.includes(item)) urls.push(item);
-            return;
+function groupTasksByCanvas(tasks: GenerationTask[], canvasById: Map<string, { title: string; projectId?: string }>, projectNameById: Map<string, string>): TaskGroup[] {
+    const groups: TaskGroup[] = [];
+    const byKey = new Map<string, TaskGroup>();
+    for (const task of tasks) {
+        const context = getTaskCanvasContext(task, canvasById, projectNameById);
+        const key = `${context.projectName}\u0000${context.canvasName}`;
+        let group = byKey.get(key);
+        if (!group) {
+            group = { key, title: context.canvasName, projectName: context.projectName, tasks: [] };
+            byKey.set(key, group);
+            groups.push(group);
         }
-        if (Array.isArray(item)) return item.forEach((value) => visit(value, key));
-        if (item && typeof item === "object") Object.entries(item).forEach(([field, value]) => visit(value, field));
-    };
-    visit(parsed);
-    return urls.slice(0, 12);
-}
-
-function isVideoResult(value: string, taskType: string) {
-    return value.startsWith("data:video/") || /\.(mp4|webm|mov)(?:$|\?)/i.test(value) || taskType.includes("video");
-}
-
-function getCanvasTitle(task: GenerationTask, projectTitleById: Map<string, string>) {
-    if (!task.projectId) return "未绑定";
-    return projectTitleById.get(task.projectId) || "未同步画布";
-}
-
-function statusBadgeClassName(status: TaskStatus) {
-    if (status === "succeeded") return "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
-    if (status === "running") return "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300";
-    if (status === "queued") return "border-blue-500/20 bg-blue-500/10 text-blue-700 dark:text-blue-300";
-    if (status === "failed") return "border-red-500/20 bg-red-500/10 text-red-700 dark:text-red-300";
-    return "border-stone-300 bg-stone-100 text-stone-600 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-400";
-}
-
-function formatModelName(task: GenerationTask) {
-    const raw = (task.model || task.provider || "").trim();
-    const model = raw.includes("::") ? raw.split("::").pop()?.trim() || raw : raw;
-
-    if (!model) return "工作流";
-    if (model === "version-router") return "版本对比工作流";
-    if (model === "workflow-router") return "工作流路由";
-    if (model === "internal-agent") return "内置工作流";
-    if (model === "openai-compatible") return "OpenAI 兼容接口";
-    return model;
-}
-
-function formatDate(value?: string) {
-    if (!value) return "-";
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? "-" : date.toLocaleString();
-}
-
-function InfoItem({ label, value }: { label: string; value: string }) {
-    return (
-        <div className="min-w-0 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-            <Typography.Text type="secondary" className="block text-xs">
-                {label}
-            </Typography.Text>
-            <Typography.Text className="block truncate text-sm" title={value}>
-                {value}
-            </Typography.Text>
-        </div>
-    );
-}
-
-function DetailBlock({ title, value }: { title: string; value: string }) {
-    return (
-        <div>
-            <Typography.Text strong>{title}</Typography.Text>
-            <pre className="mt-2 max-h-60 overflow-auto rounded-lg bg-slate-950 p-3 text-xs text-slate-100">{value}</pre>
-        </div>
-    );
-}
-
-function formatTaskJson(value?: string) {
-    if (!value) return "无";
-    try {
-        return JSON.stringify(JSON.parse(value), null, 2);
-    } catch {
-        return value;
+        group.tasks.push(task);
     }
+    return groups;
 }
 
-function backendProviderConfig(config: ReturnType<typeof resolveModelRequestConfig>) {
-    return {
-        apiFormat: config.apiFormat,
-        interfaceType: config.interfaceType,
-        baseUrl: config.baseUrl,
-        apiKey: config.apiKey,
-        model: config.model,
-        size: config.size,
-        quality: config.quality,
-        count: config.count,
-        videoSeconds: config.videoSeconds,
-        vquality: config.vquality,
-        videoGenerateAudio: config.videoGenerateAudio,
-        videoWatermark: config.videoWatermark,
-        audioVoice: config.audioVoice,
-        audioFormat: config.audioFormat,
-        audioSpeed: config.audioSpeed,
-        audioInstructions: config.audioInstructions,
-        systemPrompt: config.systemPrompt,
-    };
-}
-
-function buildVideoOperationPrompt(operation: string, prompt: string) {
-    const operationLabel = operationOptions.find((item) => item.value === operation)?.label || operation;
-    if (operation === "compare_versions") return `请对以下视频结果版本做对比分析，输出推荐版本、差异点和修改建议：\n${prompt}`;
-    return `视频编辑任务：${operationLabel}\n创作要求：${prompt}`;
+function taskEmptyState(status: TaskStatusFilter) {
+    if (status === "all") return { title: translate("library.tasks.empty.allTitle"), description: translate("library.tasks.empty.allDescription") };
+    if (status === "active") return { title: translate("library.tasks.empty.activeTitle"), description: translate("library.tasks.empty.activeDescription") };
+    if (status === "succeeded") return { title: translate("library.tasks.empty.succeededTitle"), description: translate("library.tasks.empty.succeededDescription") };
+    return { title: translate("library.tasks.empty.failedTitle"), description: translate("library.tasks.empty.failedDescription") };
 }

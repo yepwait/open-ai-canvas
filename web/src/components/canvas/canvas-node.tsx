@@ -1,159 +1,210 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
-import { BookOpenCheck, ChevronRight, Clock3, FileText, Image as ImageIcon, LoaderCircle, Lock, Music2, Play, RefreshCw, Replace, Sparkles, Square, Star, Video } from "lucide-react";
+import type { CSSProperties, ReactNode } from "react";
+import { agentNodeEntranceDelay } from "@/lib/canvas/agent-canvas-entrance";
+import {
+    AlertCircle,
+    BookOpenCheck,
+    Check,
+    ChevronRight,
+    Clapperboard,
+    Copy,
+    Download,
+    History,
+    Image as ImageIcon,
+    Lock,
+    Maximize2,
+    Music2,
+    Pencil,
+    RefreshCw,
+    RotateCcw,
+    ScanSearch,
+    Settings2,
+    ShieldAlert,
+    ShieldCheck,
+    Star,
+    Trash2,
+    Type,
+    UserRound,
+    Video,
+} from "lucide-react";
+import { translate } from "@/i18n";
+import { arkAssetMatchesImage, arkCertificationBadgeKey, arkCertificationExpired } from "@/lib/ark-assets";
+import { useAssetStore } from "@/stores/use-asset-store";
+
+import { useCanvasNodeActions } from "./canvas-node-action-context";
+import { CanvasImageLayerControls } from "./canvas-image-layer-controls";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { CometCard } from "@/components/ui/aceternity/comet-card";
+import { CANVAS_THUMBNAIL_WIDTH, type CanvasNodeRenderLOD } from "@/lib/canvas/canvas-node-lod";
+import { canvasConnectionTilt } from "@/lib/canvas/canvas-connection-tilt";
+import { CANVAS_SCREEN_CONTROL_SCALE, registerCanvasScreenControl } from "@/lib/canvas/canvas-live-viewport";
+import { storyboardMinNodeHeight } from "@/lib/canvas/canvas-storyboard-layout";
+import { currentMediaVersion, hasMediaVersionHistory } from "@/lib/canvas/canvas-media-versions";
 import { resourceStorageLabel, resourceStorageLocation, resourceStorageTitle } from "@/lib/canvas/resource-storage-status";
-import { formatBytes } from "@/lib/image-utils";
-import { CONTENT_MODERATION_ERROR_CODE, isContentModerationError } from "@/lib/generation-error";
-import { useThemeStore } from "@/stores/use-theme-store";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
-import { cacheResourceObjectUrl, getCachedResourceObjectUrl } from "@/services/resource-blob-cache";
-import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
-import { storyboardMinNodeHeight } from "./canvas-script-node";
-import { CanvasNodeType, type CanvasNodeData, type Position } from "@/types/canvas";
+import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
+import { CanvasNodeType, type CanvasNodeData, type CanvasNodeTypeId, type Position } from "@/types/canvas";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { ART_CRITIQUE_NODE_TYPE } from "@/lib/art-critique/contracts";
+import { getNodeDefinition } from "@/lib/canvas/node-registry";
+import type { NodeResizeCorner } from "@/lib/canvas/node-resize-geometry";
+import { useCanvasNodeResize } from "./use-canvas-node-resize";
+import { useCanvasConnectionTilt } from "./use-canvas-connection-tilt";
+import { useCanvasNodeResizeStyle } from "./canvas-node-resize-motion";
+import { canvasNodeRendersStatusContent, canvasNodeUsesCustomContent, CanvasNodeContent, CanvasNodeImageInfo, CanvasNodeProducedModel } from "./canvas-node-content";
+import { canvasNodeCanResyncTask } from "@/lib/canvas/canvas-task-state";
+import { CanvasReferenceNodeAction, type CanvasReferencePickState } from "./canvas-reference-picker";
 
-type ResizeCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 type CanvasTheme = (typeof canvasThemes)[keyof typeof canvasThemes];
 
 type CanvasNodeProps = {
     data: CanvasNodeData;
+    renderLOD?: CanvasNodeRenderLOD;
     dragOffset?: Position;
     scale: number;
     isSelected: boolean;
+    /** 拖拽变暗：非操作对象时变暗。 */
+    isDimmed?: boolean;
+    /** 空白节点（无内容）：常驻细描边；拖拽变暗与其他节点一致。 */
+    isBlank?: boolean;
+    mediaActive?: boolean;
     isRelated: boolean;
     isFocusRelated: boolean;
     isConnectionTarget: boolean;
-    isConnecting: boolean;
-    editRequestNonce?: number;
+    isConnecting?: boolean;
+    /** 多选时隐藏单个节点加号。 */
+    hideConnectionRails?: boolean;
+    connectionApproach?: Position;
+    forceInputMounted?: boolean;
     showImageInfo: boolean;
-    reduceMediaEffects?: boolean;
+    disableMediaEffects?: boolean;
     readOnly?: boolean;
     resourceLabel?: CanvasResourceReference;
+    referencePickState?: CanvasReferencePickState;
+    onPickReference?: (nodeId: string) => void;
     mentionReferences?: CanvasResourceReference[];
     renderNodeContent?: (node: CanvasNodeData) => ReactNode;
+    drawingProjectId?: string;
     batchCount?: number;
+    batchPreviewNodes?: CanvasNodeData[];
     batchExpanded?: boolean;
     batchClosing?: boolean;
     batchOpening?: boolean;
     batchRecovering?: boolean;
+    batchPrimary?: boolean;
     batchMotion?: { x: number; y: number; index: number };
     onMouseDown: (event: React.MouseEvent, nodeId: string) => void;
     onHoverStart: (nodeId: string) => void;
     onHoverEnd: (nodeId: string) => void;
-    onConnectStart: (event: React.PointerEvent, nodeId: string, handleType: "source" | "target", handleId?: string) => void;
+    onConnectStart: (event: React.PointerEvent, nodeId: string, handleType: "source" | "target", handleId?: string, anchorRatio?: number) => void;
     onResize: (nodeId: string, width: number, height: number, position?: Position) => void;
+    onTitleChange?: (nodeId: string, title: string) => void;
     onContentChange: (nodeId: string, content: string) => void;
     onToggleBatch?: (nodeId: string) => void;
     onSetBatchPrimary?: (node: CanvasNodeData) => void;
     onRetry?: (node: CanvasNodeData) => void;
-    onCancelTask?: (node: CanvasNodeData) => void;
+    onReloadResource?: (node: CanvasNodeData) => void;
     onOpenTaskDetails?: (node: CanvasNodeData) => void;
-    onOpenVersions?: (node: CanvasNodeData) => void;
-    onGenerateImage?: (node: CanvasNodeData) => void;
     onViewImage?: (node: CanvasNodeData) => void;
     onReplaceMedia?: (node: CanvasNodeData) => void;
-    onOpenDirector?: (node: CanvasNodeData) => void;
-    onOpenDocument?: (node: CanvasNodeData) => void;
+    onOpenTextEditor?: (node: CanvasNodeData) => void;
+    onOpenPrevis?: (node: CanvasNodeData) => void;
+    onOpenDrawing?: (node: CanvasNodeData) => void;
+    onMediaPlayRequest?: (nodeId: string) => void;
     onContextMenu: (event: React.MouseEvent, nodeId: string) => void;
-};
-
-type NodeContentRendererProps = {
-    node: CanvasNodeData;
-    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
-    isEditingContent: boolean;
-    textareaRef: React.RefObject<HTMLTextAreaElement | null>;
-    isBatchRoot: boolean;
-    batchCount: number;
-    batchExpanded: boolean;
-    batchOpening: boolean;
-    batchRecovering: boolean;
-    renderNodeContent?: (node: CanvasNodeData) => ReactNode;
-    onContentChange: (nodeId: string, content: string) => void;
-    onStopEditing: () => void;
-    mentionReferences: CanvasResourceReference[];
-    onRetry?: (node: CanvasNodeData) => void;
-    onCancelTask?: (node: CanvasNodeData) => void;
-    onOpenTaskDetails?: (node: CanvasNodeData) => void;
-    onGenerateImage?: (node: CanvasNodeData) => void;
-    onToggleBatch?: () => void;
-    onSetBatchPrimary?: () => void;
-    reduceMediaEffects?: boolean;
 };
 
 export const CanvasNode = React.memo(function CanvasNode({
     data,
+    renderLOD = "full",
     dragOffset,
     scale,
     isSelected,
+    isDimmed = false,
+    isBlank = false,
+    mediaActive = false,
     isRelated,
     isFocusRelated,
     isConnectionTarget,
-    isConnecting,
-    editRequestNonce = 0,
+    isConnecting = false,
+    hideConnectionRails = false,
+    connectionApproach,
+    forceInputMounted = false,
     showImageInfo,
-    reduceMediaEffects = false,
+    disableMediaEffects = false,
     readOnly = false,
     resourceLabel,
     mentionReferences = [],
     renderNodeContent,
+    drawingProjectId,
     batchCount = 0,
+    batchPreviewNodes,
     batchExpanded = false,
     batchClosing = false,
     batchOpening = false,
     batchRecovering = false,
+    batchPrimary = false,
     batchMotion,
+    referencePickState,
+    onPickReference,
     onMouseDown,
     onHoverStart,
     onHoverEnd,
     onConnectStart,
     onResize,
+    onTitleChange,
     onContentChange,
     onToggleBatch,
     onSetBatchPrimary,
     onRetry,
-    onCancelTask,
+    onReloadResource,
     onOpenTaskDetails,
-    onOpenVersions,
-    onGenerateImage,
     onViewImage,
-    onReplaceMedia,
-    onOpenDirector,
-    onOpenDocument,
+    onOpenTextEditor,
+    onOpenPrevis,
+    onOpenDrawing,
+    onMediaPlayRequest,
     onContextMenu,
 }: CanvasNodeProps) {
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const theme = canvasThemes[useActiveTheme()];
     const [hovered, setHovered] = useState(false);
+    const hoverTimer = useRef<number | undefined>(undefined);
     const [isEditingContent, setIsEditingContent] = useState(false);
+    const [titleDraft, setTitleDraft] = useState<string | null>(null);
+    const titleEditSettledRef = useRef(false);
+    const isEditingTitle = titleDraft !== null;
+    const { download: downloadNode, duplicate: duplicateNode, deleteNode, openMediaVersions, dramaStaleNodeIds, refreshFromDrama } = useCanvasNodeActions();
     const hasImageContent = data.type === CanvasNodeType.Image && Boolean(data.metadata?.content);
     const hasVideoContent = data.type === CanvasNodeType.Video && Boolean(data.metadata?.content);
-    const hasAudioContent = data.type === CanvasNodeType.Audio && Boolean(data.metadata?.content);
+    const hasAudioContent = data.type === CanvasNodeType.Audio && Boolean(data.metadata?.content || data.metadata?.storageKey);
+    const mediaDimensionLabel = formatMediaDimensionLabel(data, hasImageContent || hasVideoContent);
+    const isComposerNode = data.type === CanvasNodeType.Config;
     const hasMediaContent = hasImageContent || hasVideoContent || hasAudioContent;
-    const isGeneratingNode = data.type !== CanvasNodeType.Frame && data.metadata?.status === "loading";
-    const isBatchRoot = data.type === CanvasNodeType.Image && Boolean(data.metadata?.isBatchRoot) && batchCount > 1;
+    const producedModelStored = data.metadata?.producedModel;
+    const showProducedModel = showImageInfo && hasMediaContent && Boolean(producedModelStored);
+    const isBatchRoot = data.type === CanvasNodeType.Image && Boolean(data.metadata?.isBatchRoot) && (batchCount > 1 || Boolean(data.metadata?.imageLayerGroup));
     const isBatchChild = data.type === CanvasNodeType.Image && Boolean(data.metadata?.batchRootId);
+    const showVersionBadge = !readOnly && Boolean(openMediaVersions) && hasMediaVersionHistory(data);
+    const dramaStale = !readOnly && Boolean(dramaStaleNodeIds?.has(data.id));
+    const showStatusTrack = Boolean(resourceLabel || data.metadata?.locked || isBatchRoot || (isBatchChild && !readOnly) || (hasMediaContent && !readOnly) || showVersionBadge || dramaStale);
     const isActive = isConnectionTarget || isSelected || isFocusRelated;
-    const imageBorderColor = isActive ? theme.accent.primary : isRelated && !isBatchChild ? theme.accent.primary : "transparent";
+    const showConnectionRails = !isConnecting && !hideConnectionRails && (hovered || isSelected || isFocusRelated);
+    const effectiveRenderLOD: CanvasNodeRenderLOD = renderLOD === "full" || hovered || isEditingContent || isEditingTitle || mediaActive ? "full" : renderLOD;
+    const showChrome = effectiveRenderLOD === "full";
+    const thumbnail = data.width * scale < CANVAS_THUMBNAIL_WIDTH;
+    const nodeState = isFocusRelated ? "focus" : isConnectionTarget ? "target" : isSelected ? "selected" : isRelated && !isBatchChild ? "related" : "idle";
+    const showOutputConnection = getNodeDefinition(data.type)?.showOutputConnection !== false;
     const assetTags = data.metadata?.assetTags?.filter((tag) => tag.trim()) || [];
     const scriptMinHeight = data.type === CanvasNodeType.Script ? storyboardMinNodeHeight(data.metadata?.storyboardComposerHeight) : null;
-    const cometDepth = hasMediaContent ? 6.8 : data.type === CanvasNodeType.Script ? 2.8 : 4.6;
-    const cometTranslate = hasMediaContent ? 6 : data.type === CanvasNodeType.Script ? 2.5 : 4;
-    const cometDisabled = reduceMediaEffects || Boolean(dragOffset) || isEditingContent || isGeneratingNode || scale < 0.32 || batchClosing || batchOpening;
     const textareaRef = useRef<HTMLTextAreaElement>(null);
-    const resizeRef = useRef({
-        isResizing: false,
-        corner: "bottom-right" as ResizeCorner,
-        startX: 0,
-        startY: 0,
-        startLeft: 0,
-        startTop: 0,
-        startWidth: 0,
-        startHeight: 0,
-        keepRatio: false,
-        ratio: 1,
-    });
+    const nodeRef = useRef<HTMLDivElement>(null);
+    const shellRef = useRef<HTMLDivElement>(null);
+    const resizeMotion = useCanvasNodeResizeStyle(nodeRef, data, dragOffset);
+    const handleResizePointerDown = useCanvasNodeResize(data, scale, scriptMinHeight, onResize, readOnly);
+    const generationStatus = data.metadata?.status;
+    const generationRevealing = useGenerationReveal(generationStatus, disableMediaEffects);
+    const statusShownInContent = canvasNodeRendersStatusContent(data, { isBatchRoot, isEditingContent, hasCustomRenderer: Boolean(renderNodeContent) });
+    const statusBadge = generationStatus === "success" ? (generationRevealing ? generationStatus : undefined) : (generationStatus === "loading" || generationStatus === "error") && !statusShownInContent ? generationStatus : undefined;
+    const canResyncTask = canvasNodeCanResyncTask(data.metadata, data.type);
 
     useEffect(() => {
         const textarea = textareaRef.current;
@@ -171,10 +222,7 @@ export const CanvasNode = React.memo(function CanvasNode({
         textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
     }, [isEditingContent]);
 
-    useEffect(() => {
-        if (readOnly || !editRequestNonce || data.type !== CanvasNodeType.Text) return;
-        setIsEditingContent(true);
-    }, [data.type, editRequestNonce, readOnly]);
+    useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
 
     useEffect(() => {
         if (!isEditingContent) return;
@@ -191,113 +239,114 @@ export const CanvasNode = React.memo(function CanvasNode({
         return () => window.removeEventListener("pointerdown", handleOutsidePointerDown, true);
     }, [isEditingContent]);
 
-    const handleResizeMove = useCallback(
-        (event: MouseEvent) => {
-            if (!resizeRef.current.isResizing) return;
-
-            const dx = (event.clientX - resizeRef.current.startX) / scale;
-            const dy = (event.clientY - resizeRef.current.startY) / scale;
-            const minWidth = data.type === CanvasNodeType.Script ? 800 : 220;
-            const minHeight = scriptMinHeight || 160;
-            const startRight = resizeRef.current.startLeft + resizeRef.current.startWidth;
-            const startBottom = resizeRef.current.startTop + resizeRef.current.startHeight;
-            const fromLeft = resizeRef.current.corner.includes("left");
-            const fromTop = resizeRef.current.corner.includes("top");
-            const rawWidth = Math.max(minWidth, resizeRef.current.startWidth + (fromLeft ? -dx : dx));
-            const rawHeight = Math.max(minHeight, resizeRef.current.startHeight + (fromTop ? -dy : dy));
-            let width = rawWidth;
-            let height = rawHeight;
-            if (resizeRef.current.keepRatio) {
-                const ratio = resizeRef.current.ratio;
-                if (Math.abs(dx) >= Math.abs(dy)) {
-                    height = width / ratio;
-                } else {
-                    width = height * ratio;
-                }
-                if (height < minHeight) {
-                    height = minHeight;
-                    width = height * ratio;
-                }
-                if (width < minWidth) {
-                    width = minWidth;
-                    height = width / ratio;
-                }
-            }
-
-            onResize(data.id, width, height, {
-                x: fromLeft ? startRight - width : resizeRef.current.startLeft,
-                y: fromTop ? startBottom - height : resizeRef.current.startTop,
-            });
-        },
-        [data.id, data.type, onResize, scale, scriptMinHeight],
-    );
-
-    const handleResizeUp = useCallback(() => {
-        resizeRef.current.isResizing = false;
-        window.removeEventListener("mousemove", handleResizeMove);
-        window.removeEventListener("mouseup", handleResizeUp);
-    }, [handleResizeMove]);
-
-    const handleResizeMouseDown = (event: React.MouseEvent, corner: ResizeCorner) => {
-        event.stopPropagation();
-        event.preventDefault();
-        resizeRef.current = {
-            isResizing: true,
-            corner,
-            startX: event.clientX,
-            startY: event.clientY,
-            startLeft: data.position.x,
-            startTop: data.position.y,
-            startWidth: data.width,
-            startHeight: data.height,
-            keepRatio: (data.type === CanvasNodeType.Image && !data.metadata?.freeResize) || data.type === CanvasNodeType.Video,
-            ratio: (data.metadata?.naturalWidth || data.width) / (data.metadata?.naturalHeight || data.height || 1),
-        };
-        window.addEventListener("mousemove", handleResizeMove);
-        window.addEventListener("mouseup", handleResizeUp);
+    const startTitleEdit = () => {
+        titleEditSettledRef.current = false;
+        setTitleDraft(data.title);
     };
 
-    useEffect(() => {
-        return () => {
-            window.removeEventListener("mousemove", handleResizeMove);
-            window.removeEventListener("mouseup", handleResizeUp);
-        };
-    }, [handleResizeMove, handleResizeUp]);
+    const commitTitle = () => {
+        if (titleEditSettledRef.current) return;
+        titleEditSettledRef.current = true;
+        const next = titleDraft?.trim();
+        setTitleDraft(null);
+        if (next && next !== data.title) onTitleChange?.(data.id, next);
+    };
+
+    const cancelTitle = () => {
+        titleEditSettledRef.current = true;
+        setTitleDraft(null);
+    };
+
+    const connectionTilt = isConnectionTarget && !disableMediaEffects && !dragOffset ? canvasConnectionTilt(data, connectionApproach) : undefined;
+    useCanvasConnectionTilt(nodeRef, shellRef, connectionTilt);
+    // 只在挂载时读一次：Agent 刚建的节点带着错开的延迟入场，之后的重渲染不再重放。
+    const [entranceDelay] = useState(() => agentNodeEntranceDelay(data.id));
 
     return (
         <div
+            ref={nodeRef}
             data-node-id={data.id}
-            className={`node-element absolute flex select-none flex-col ${dragOffset ? "cursor-grabbing" : "cursor-default"} ${isSelected ? "z-50" : "z-10"}`}
-            style={{
-                transform: `translate(${data.position.x + (dragOffset?.x || 0)}px, ${data.position.y + (dragOffset?.y || 0)}px)`,
-                width: data.width,
-                height: data.height,
-                contain: "layout style",
-            }}
-            onMouseEnter={() => {
-                setHovered(true);
+            data-canvas-dimmed={isDimmed || undefined}
+            data-canvas-blank={isBlank || undefined}
+            data-canvas-reference-state={referencePickState}
+            data-node-kind={data.metadata?.workflowKind === "character" ? "character" : data.type}
+            data-popover-anchor-container
+            data-node-lod={effectiveRenderLOD}
+            data-thumbnail={thumbnail || undefined}
+            data-agent-enter={entranceDelay === null ? undefined : "true"}
+            className={`node-element absolute flex select-none flex-col ${dragOffset ? "cursor-grabbing" : data.type === CanvasNodeType.Drawing ? "cursor-pointer" : "cursor-default"} ${isSelected && data.type === CanvasNodeType.Video ? "z-[var(--z-node-toolbar)]" : isSelected || isFocusRelated || isConnectionTarget ? "z-[var(--z-node-active)]" : "z-[var(--z-node)]"}`}
+            style={
+                {
+                    transform: `translate(${data.position.x + (dragOffset?.x || 0)}px, ${data.position.y + (dragOffset?.y || 0)}px)`,
+                    width: data.width,
+                    height: data.height,
+                    contain: "layout style",
+                    ...(entranceDelay === null ? {} : { "--agent-enter-delay": `${entranceDelay}ms` }),
+                } as CSSProperties
+            }
+            onMouseEnter={(event) => {
+                if (onPickReference) return;
                 onHoverStart(data.id);
+                // 扫过缩略图时只画轮廓，停留后再加载编辑器。单选和连线不等计时器。
+                if (renderLOD === "full" || isConnecting) setHovered(true);
+                else {
+                    const element = event.currentTarget;
+                    hoverTimer.current = window.setTimeout(() => {
+                        if (!element.closest('[data-canvas-viewport-interacting="true"], [data-canvas-node-dragging="true"]')) setHovered(true);
+                    }, 110);
+                }
             }}
             onMouseLeave={() => {
+                window.clearTimeout(hoverTimer.current);
                 setHovered(false);
                 onHoverEnd(data.id);
             }}
-            onContextMenu={(event) => onContextMenu(event, data.id)}
+            onContextMenu={(event) => {
+                if (onPickReference) {
+                    event.preventDefault();
+                    return;
+                }
+                onContextMenu(event, data.id);
+            }}
+            onPointerDownCapture={() => resizeMotion?.finishAll()}
         >
-            <CometCard
-                containerClassName="overflow-visible"
-                className={`canvas-node-shell relative h-full w-full overflow-visible rounded-[18px] border ${isGeneratingNode ? "canvas-node-shell-generating" : ""}`}
-                rotateDepth={cometDepth}
-                translateDepth={cometTranslate}
-                disabled={cometDisabled}
-                glare={!isGeneratingNode}
+            {showChrome ? (
+                <NodeExternalHeader
+                    node={data}
+                    scale={scale}
+                    dimensionLabel={mediaDimensionLabel}
+                    active={isSelected || isFocusRelated}
+                    editable={!onPickReference && !readOnly && !data.metadata?.locked && Boolean(onTitleChange)}
+                    editing={!onPickReference && isEditingTitle}
+                    draft={titleDraft ?? data.title}
+                    theme={theme}
+                    onDraftChange={setTitleDraft}
+                    onEdit={startTitleEdit}
+                    onCommit={commitTitle}
+                    onCancel={cancelTitle}
+                />
+            ) : null}
+            <div
+                ref={shellRef}
+                inert={Boolean(onPickReference)}
+                className="canvas-node-shell relative h-full w-full overflow-visible rounded-[var(--node-radius)]"
+                data-node-state={nodeState}
+                data-generation-reveal={generationRevealing ? "true" : undefined}
+                data-connection-tilt={connectionTilt ? "true" : undefined}
                 data-state={data.metadata?.status || (isActive ? "active" : isRelated ? "related" : "idle")}
-                style={{
-                    background: hasImageContent || hasVideoContent ? "transparent" : theme.node.fill,
-                    borderColor: hasImageContent ? imageBorderColor : isActive ? theme.accent.primary : isRelated ? theme.accent.primary : theme.node.stroke,
-                    boxShadow: isActive ? `0 0 0 1px ${theme.accent.primary}66, 0 28px 80px ${theme.spatial.shadow}` : isRelated && !isBatchChild ? `0 0 0 1px ${theme.accent.primary}35, 0 22px 60px ${theme.spatial.shadow}` : undefined,
-                }}
+                style={
+                    {
+                        background: hasImageContent || hasVideoContent ? "transparent" : theme.node.fill,
+                        // 固定占位但不绘制描边，避免聚焦切换时边框宽度变化造成白边跳动。
+                        border: isComposerNode ? "0" : "1px solid transparent",
+                        boxShadow: isComposerNode || !showChrome ? "none" : isSelected || isFocusRelated ? theme.node.hoverShadow : theme.node.shadow,
+                        "--node-focus": theme.node.activeStroke,
+                    } as React.CSSProperties
+                }
                 onMouseDown={(event) => onMouseDown(event, data.id)}
+                onPointerDown={(event) => {
+                    if (event.pointerType === "touch") onMouseDown(event, data.id);
+                }}
                 onDoubleClick={(event) => {
                     if (isBatchRoot) {
                         event.stopPropagation();
@@ -309,399 +358,389 @@ export const CanvasNode = React.memo(function CanvasNode({
                         onViewImage?.(data);
                         return;
                     }
-                    if (data.metadata?.directorSceneId) {
+                    if (data.metadata?.previsSceneId) {
                         event.stopPropagation();
-                        onOpenDirector?.(data);
+                        onOpenPrevis?.(data);
                         return;
                     }
-                    if (data.metadata?.document?.kind === "novel" && data.metadata?.storyInputMode !== "brief") {
+                    if (data.type === CanvasNodeType.Drawing) {
                         event.stopPropagation();
-                        onOpenDocument?.(data);
+                        onOpenDrawing?.(data);
                         return;
                     }
-                    if (readOnly || data.type !== CanvasNodeType.Text) return;
+                    if (!readOnly && data.type === CanvasNodeType.Text && data.metadata?.workflowKind === "character" && (data.metadata.characterAssetId || data.metadata.officialAssetId)) {
+                        event.stopPropagation();
+                        onOpenTextEditor?.(data);
+                        return;
+                    }
+                    if (readOnly || data.metadata?.locked || data.type !== CanvasNodeType.Text) return;
                     event.stopPropagation();
                     setIsEditingContent(true);
                 }}
             >
                 <div
-                    className={`relative flex h-full w-full items-center justify-center rounded-[inherit] ${isBatchRoot || data.type === CanvasNodeType.Script ? "overflow-visible" : "overflow-hidden"}`}
+                    className={`relative flex h-full w-full items-center justify-center rounded-[inherit] ${isBatchRoot || data.type === CanvasNodeType.Script || data.type === CanvasNodeType.BatchTable || isComposerNode ? "overflow-visible" : "overflow-hidden"}`}
                     style={
                         {
-                            background: hasImageContent || hasVideoContent ? "transparent" : theme.node.fill,
+                            background: hasImageContent || hasVideoContent || hasAudioContent ? "transparent" : theme.node.fill,
                             "--batch-from-x": `${batchMotion?.x || 0}px`,
                             "--batch-from-y": `${batchMotion?.y || 0}px`,
                             "--batch-from-rotate": `${6 + (batchMotion?.index || 0) * 4}deg`,
-                            animation: data.metadata?.batchRootId ? (batchClosing ? "canvas-batch-child-out 260ms cubic-bezier(.4,0,.2,1) both" : "canvas-batch-child-in 340ms cubic-bezier(.2,.85,.18,1) both") : undefined,
-                            animationDelay: data.metadata?.batchRootId ? `${batchClosing ? 0 : 45 + (batchMotion?.index || 0) * 24}ms` : undefined,
+                            animation:
+                                isBatchChild && (batchClosing || batchOpening)
+                                    ? batchClosing
+                                        ? `canvas-batch-child-out var(--motion-dur-base-calc) var(--motion-ease-in-out) both`
+                                        : `canvas-batch-child-in var(--motion-dur-slow-calc) var(--motion-ease-out) both`
+                                    : undefined,
+                            animationDelay: isBatchChild && (batchClosing || batchOpening) ? `${batchClosing ? 0 : 45 + (batchMotion?.index || 0) * 24}ms` : undefined,
                         } as React.CSSProperties
                     }
                 >
-                    <NodeContent
+                    {/* 节点状态徽章（对应 #97 决策2）：内容区已展示生成中/失败时不重复；完成徽章只在本次刚生成完时短暂出现。 */}
+                    {showChrome && statusBadge && data.type !== CanvasNodeType.Frame ? <NodeStatusBadge status={statusBadge} /> : null}
+                    <CanvasNodeContent
                         node={data}
                         theme={theme}
+                        renderLOD={effectiveRenderLOD}
                         isEditingContent={isEditingContent}
+                        contentReadOnly={readOnly || Boolean(data.metadata?.locked)}
                         textareaRef={textareaRef}
                         isBatchRoot={isBatchRoot}
                         batchCount={batchCount}
+                        batchPreviewNodes={batchPreviewNodes}
                         batchExpanded={batchExpanded}
                         batchOpening={batchOpening}
                         batchRecovering={batchRecovering}
                         renderNodeContent={renderNodeContent}
+                        drawingProjectId={drawingProjectId}
                         mentionReferences={mentionReferences}
                         onContentChange={onContentChange}
                         onStopEditing={() => setIsEditingContent(false)}
                         onRetry={onRetry}
-                        onCancelTask={onCancelTask}
+                        onReloadResource={onReloadResource}
                         onOpenTaskDetails={onOpenTaskDetails}
-                        onGenerateImage={onGenerateImage}
                         onToggleBatch={() => onToggleBatch?.(data.id)}
-                        onSetBatchPrimary={() => onSetBatchPrimary?.(data)}
-                        reduceMediaEffects={reduceMediaEffects}
+                        disableMediaEffects={disableMediaEffects}
+                        mediaActive={mediaActive}
+                        onMediaPlayRequest={onMediaPlayRequest}
                     />
                 </div>
 
-                {(hasImageContent || hasVideoContent) && !readOnly ? (
+                {showChrome && data.type === CanvasNodeType.Text && data.metadata?.workflowKind !== "character" && !readOnly ? (
                     <div
-                        className={`absolute bottom-[10%] left-1/2 z-40 -translate-x-1/2 motion-safe:transition motion-safe:duration-200 ${hovered || isSelected ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-3 opacity-0"}`}
+                        className={`absolute bottom-[10%] left-1/2 z-[var(--node-z-overlay)] -translate-x-1/2 motion-safe:transition motion-safe:duration-200 ${isSelected ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-3 opacity-0"}`}
                         onMouseDown={(event) => event.stopPropagation()}
                         onPointerDown={(event) => event.stopPropagation()}
                     >
                         <button
                             type="button"
-                            className="inline-flex h-9 items-center gap-2 rounded-full border px-4 text-xs font-semibold shadow-lg backdrop-blur-xl transition hover:-translate-y-0.5 hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 motion-reduce:hover:translate-y-0"
-                            style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text, outlineColor: theme.accent.primary }}
-                            onClick={(event) => { event.stopPropagation(); onReplaceMedia?.(data); }}
-                            aria-label="替换媒体"
+                            className="canvas-node-inline-action inline-flex h-9 items-center gap-2 px-3 text-xs font-medium backdrop-blur-xl transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+                            style={{ outlineColor: theme.accent.primary }}
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                onOpenTextEditor?.(data);
+                            }}
+                            aria-label="放大编辑文本"
                         >
-                            <Replace className="size-3.5" />
-                            替换
+                            <Maximize2 className="size-3.5" />
+                            放大编辑
                         </button>
                     </div>
                 ) : null}
 
-                {hasMediaContent && !readOnly ? <ResourceStorageBadge storageKey={data.metadata?.storageKey} active={isActive} align={resourceLabel ? "left" : "right"} theme={theme} /> : null}
-                {resourceLabel ? <ResourceLabelBadge reference={resourceLabel} theme={theme} /> : null}
-                {data.metadata?.versionLabel ? (
-                    <button
-                        type="button"
-                        className="absolute left-3 top-3 z-40 inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[10px] font-semibold backdrop-blur transition hover:brightness-110"
-                        style={{ background: theme.toolbar.panel, borderColor: data.metadata.versionPrimary ? theme.node.activeStroke : theme.toolbar.border, color: data.metadata.versionPrimary ? theme.node.activeStroke : theme.node.text }}
-                        title="查看版本对比"
-                        onMouseDown={(event) => event.stopPropagation()}
-                        onClick={(event) => { event.stopPropagation(); onOpenVersions?.(data); }}
-                    >
-                        <Star className={`size-3 ${data.metadata.versionPrimary ? "fill-current" : ""}`} />{data.metadata.versionLabel}
-                    </button>
-                ) : null}
-                {data.metadata?.locked ? <div className="pointer-events-none absolute right-3 top-3 z-40 grid size-7 place-items-center rounded-md border backdrop-blur" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.muted }} title="节点已锁定"><Lock className="size-3.5" /></div> : null}
-                {assetTags.length || (showImageInfo && hasImageContent) ? (
-                    <div className="pointer-events-none absolute inset-x-3 bottom-3 z-40 flex items-end justify-between gap-2">
-                        {assetTags.length ? <AssetTagBadges tags={assetTags} theme={theme} /> : null}
-                        {showImageInfo && hasImageContent ? <ImageInfoBar node={data} /> : null}
+                {showChrome && showStatusTrack ? (
+                    <div className="canvas-node-badges absolute z-[var(--node-z-overlay)] flex min-w-0 items-center justify-end gap-1" data-compact={thumbnail || undefined}>
+                        {resourceLabel && data.type !== CanvasNodeType.Image ? <ResourceLabelBadge reference={resourceLabel} /> : null}
+                        {data.type === CanvasNodeType.Image && hasImageContent && data.metadata?.assetId ? <ArkCertificationBadge assetId={data.metadata.assetId} storageKey={data.metadata.storageKey} /> : null}
+                        {hasMediaContent && !readOnly ? <ResourceStorageBadge storageKey={data.metadata?.storageKey} active={isActive} theme={theme} /> : null}
+                        {isBatchRoot ? <BatchToggleBadge count={batchCount} expanded={batchExpanded} theme={theme} onToggle={() => onToggleBatch?.(data.id)} /> : null}
+                        {data.metadata?.imageLayerGroup && !readOnly ? <CanvasImageLayerControls node={data} /> : null}
+                        {isBatchChild && !data.metadata?.imageLayer && !data.metadata?.layerExtraction && !readOnly ? (
+                            <BatchPrimaryBadge visible={batchPrimary || hovered || isSelected} selected={batchPrimary} theme={theme} onSelect={() => onSetBatchPrimary?.(data)} />
+                        ) : null}
+                        {dramaStale ? <DramaStaleBadge theme={theme} onRefresh={refreshFromDrama ? () => refreshFromDrama(data) : undefined} /> : null}
+                        {showVersionBadge ? <MediaVersionBadge node={data} onOpen={() => openMediaVersions?.(data)} /> : null}
+                        {data.metadata?.locked ? <NodeLockBadge theme={theme} /> : null}
                     </div>
                 ) : null}
-
-                {!hasImageContent && !hasVideoContent && !hasAudioContent ? <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12" style={{ background: `linear-gradient(to top, ${theme.canvas.background}66, transparent)` }} /> : null}
-
-                {!readOnly && !data.metadata?.locked ? <>
-                    <ResizeHandle corner="top-left" onMouseDown={handleResizeMouseDown} />
-                    <ResizeHandle corner="top-right" onMouseDown={handleResizeMouseDown} />
-                    <ResizeHandle corner="bottom-left" onMouseDown={handleResizeMouseDown} />
-                    <ResizeHandle corner="bottom-right" onMouseDown={handleResizeMouseDown} />
-                </> : null}
-            </CometCard>
-
-            {!readOnly && data.type !== CanvasNodeType.Script ? <ConnectionHandleDot side="left" scale={scale} visible={hovered || isSelected || isConnecting} theme={theme} onPointerDown={(event) => onConnectStart(event, data.id, "target")} /> : null}
-            {!readOnly && data.type !== CanvasNodeType.Script ? <ConnectionHandleDot side="right" scale={scale} visible={data.type !== CanvasNodeType.Config && (hovered || isSelected || isConnecting)} theme={theme} onPointerDown={(event) => onConnectStart(event, data.id, "source")} /> : null}
-
-        </div>
-    );
-});
-
-function NodeContent(props: NodeContentRendererProps) {
-    const hasCustomContent = props.node.type === CanvasNodeType.Config
-        || props.node.type === CanvasNodeType.Script
-        || (props.node.metadata?.workflowKind === "story_input" && !props.isEditingContent)
-        || (props.node.metadata?.workflowKind === "styleboard" && !props.node.metadata.content);
-    if (hasCustomContent && props.renderNodeContent) return props.renderNodeContent(props.node);
-    if (props.isBatchRoot) return <ImageNodeContent {...props} />;
-    if (props.node.metadata?.status === "loading") return <LoadingContent node={props.node} theme={props.theme} onCancelTask={props.onCancelTask} onOpenTaskDetails={props.onOpenTaskDetails} />;
-    if (props.node.metadata?.status === "error") return <ErrorContent node={props.node} theme={props.theme} onRetry={props.onRetry} />;
-
-    const Renderer = nodeContentRenderers[props.node.type];
-    return Renderer ? <Renderer {...props} /> : <UnknownNodeContent theme={props.theme} />;
-}
-
-const nodeContentRenderers = {
-    [CanvasNodeType.Text]: TextContent,
-    [CanvasNodeType.Script]: UnknownNodeContent,
-    [CanvasNodeType.Skill]: SkillContent,
-    [CanvasNodeType.Image]: ImageNodeContent,
-    [CanvasNodeType.Config]: EmptyImageContent,
-    [CanvasNodeType.Video]: VideoNodeContent,
-    [CanvasNodeType.Audio]: AudioNodeContent,
-    [CanvasNodeType.Frame]: UnknownNodeContent,
-} satisfies Record<CanvasNodeType, (props: NodeContentRendererProps) => ReactNode>;
-
-function LoadingContent({ node, theme, onCancelTask, onOpenTaskDetails }: Pick<NodeContentRendererProps, "node" | "theme" | "onCancelTask" | "onOpenTaskDetails">) {
-    const taskId = node.metadata?.taskId;
-    const progress = typeof node.metadata?.taskProgress === "number" ? Math.max(0, Math.min(100, Math.round(node.metadata.taskProgress))) : null;
-    const statusLabel = taskStatusLabel(node.metadata?.taskStatus);
-    const elapsed = useTaskElapsed(node.metadata?.taskCreatedAt);
-    return (
-        <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 px-5 text-center" style={{ color: theme.node.activeStroke }}>
-            <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
-            <span className="text-[10px] font-semibold">{node.metadata?.taskStage || (taskId ? "任务处理中" : "正在创建任务")}</span>
-            {taskId ? (
-                <div className="flex w-full max-w-[210px] flex-col items-center gap-1.5">
-                    <div className="max-w-full truncate text-[11px] font-medium" style={{ color: theme.node.text }}>
-                        {statusLabel}
-                        {progress !== null ? ` · ${progress}%` : ""}
-                    </div>
-                    {progress !== null ? (
-                        <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: theme.node.stroke }}>
-                            <div className="h-full rounded-full transition-[width]" style={{ width: `${progress}%`, background: theme.node.activeStroke }} />
+                {/* 批次子图操作条：成功子项提供下载/副本/设为主图，失败子项提供重试/删除 */}
+                {showChrome && isBatchChild && !readOnly && (hasImageContent || data.metadata?.status === "error") && (hovered || isSelected) ? (
+                    <div className="absolute inset-x-0 bottom-2 z-[var(--node-z-overlay)] flex justify-center" data-canvas-node-toolbar onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
+                        <div className="flex items-center gap-0.5 rounded-[var(--r-md)] border px-1 py-1" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }}>
+                            {hasImageContent ? <BatchChildActionButton theme={theme} label="下载图片" icon={<Download className="size-3.5" />} onClick={() => downloadNode?.(data)} /> : null}
+                            {hasImageContent ? <BatchChildActionButton theme={theme} label="创建副本" icon={<Copy className="size-3.5" />} onClick={() => duplicateNode?.(data)} /> : null}
+                            {hasImageContent && !data.metadata?.imageLayer && !data.metadata?.layerExtraction ? (
+                                <BatchChildActionButton
+                                    theme={theme}
+                                    label={batchPrimary ? "当前主图" : "设为主图"}
+                                    icon={<Star className={`size-3.5 ${batchPrimary ? "fill-current" : ""}`} style={{ color: theme.accent.primary }} />}
+                                    onClick={() => onSetBatchPrimary?.(data)}
+                                />
+                            ) : null}
+                            {data.metadata?.status === "error" && canResyncTask ? <BatchChildActionButton theme={theme} label="重新获取结果" icon={<RefreshCw className="size-3.5" />} onClick={() => onReloadResource?.(data)} /> : null}
+                            {data.metadata?.status === "error" ? (
+                                <BatchChildActionButton theme={theme} label={data.metadata?.taskCanRecoverMedia ? "重新保存" : "重新生成"} icon={<RotateCcw className="size-3.5" />} onClick={() => onRetry?.(data)} />
+                            ) : null}
+                            {data.metadata?.status === "error" ? <BatchChildActionButton theme={theme} label="删除" icon={<Trash2 className="size-3.5" />} danger onClick={() => deleteNode?.(data)} /> : null}
                         </div>
-                    ) : null}
-                    <div className="max-w-full truncate text-[10px] tabular-nums" style={{ color: theme.node.muted }}>
-                        <Clock3 className="mr-1 inline size-3" />{elapsed} · {shortTaskId(taskId)}
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5">
-                        <button type="button" className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[10px] font-medium transition hover:brightness-110" style={{ background: theme.toolbar.itemHover, color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onOpenTaskDetails?.(node); }}><FileText className="size-3" />详情</button>
-                        <button type="button" className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[10px] font-medium transition hover:brightness-110" style={{ background: `${theme.accent.danger}16`, color: theme.accent.danger }} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onCancelTask?.(node); }}><Square className="size-2.5 fill-current" />取消</button>
+                ) : null}
+                {/* 批次主图位（折叠根节点封面）常驻下载按钮 */}
+                {showChrome && isBatchRoot && hasImageContent && !readOnly && (!data.metadata?.imageLayerGroup?.compositeStatus || data.metadata.imageLayerGroup.compositeStatus === "ready") ? (
+                    <div className="canvas-node-batch-download absolute bottom-2 right-2 z-[var(--node-z-overlay)]" onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
+                        <BatchChildActionButton theme={theme} label={data.metadata?.imageLayerGroup ? "下载合成图" : "下载主图"} icon={<Download className="size-3.5" />} onClick={() => downloadNode?.(data)} />
                     </div>
-                </div>
+                ) : null}
+                {showChrome && (assetTags.length || showProducedModel || (showImageInfo && hasImageContent)) ? (
+                    <div className={`pointer-events-none absolute inset-x-3 z-[var(--node-z-overlay)] flex items-end justify-between gap-2 ${mediaActive && hasVideoContent ? "bottom-16" : "bottom-3"}`}>
+                        <div className="flex min-w-0 items-end gap-1">
+                            {assetTags.length ? <AssetTagBadges tags={assetTags} theme={theme} /> : null}
+                            {showProducedModel ? <CanvasNodeProducedModel stored={producedModelStored!} /> : null}
+                        </div>
+                        {showImageInfo && hasImageContent ? <CanvasNodeImageInfo node={data} /> : null}
+                    </div>
+                ) : null}
+
+                {showChrome && !readOnly && !data.metadata?.locked && (isSelected || hovered) ? (
+                    <>
+                        <ResizeHandle corner="top-left" onPointerDown={handleResizePointerDown} />
+                        <ResizeHandle corner="top-right" onPointerDown={handleResizePointerDown} />
+                        <ResizeHandle corner="bottom-left" onPointerDown={handleResizePointerDown} />
+                        <ResizeHandle corner="bottom-right" onPointerDown={handleResizePointerDown} />
+                    </>
+                ) : null}
+            </div>
+
+            {!onPickReference && !hideConnectionRails && (showChrome || forceInputMounted) && !readOnly && data.type !== CanvasNodeType.Script && data.type !== CanvasNodeType.BatchTable ? (
+                <ConnectionSideRail side="left" theme={theme} compact={thumbnail} visible={showConnectionRails} onPointerDown={(event, anchorRatio) => onConnectStart(event, data.id, "target", undefined, anchorRatio)} />
+            ) : null}
+            {!onPickReference && !hideConnectionRails && showChrome && !readOnly && data.type !== CanvasNodeType.Script && data.type !== CanvasNodeType.Config && showOutputConnection ? (
+                <ConnectionSideRail side="right" theme={theme} compact={thumbnail} visible={showConnectionRails} onPointerDown={(event, anchorRatio) => onConnectStart(event, data.id, "source", undefined, anchorRatio)} />
+            ) : null}
+            {onPickReference && (referencePickState === "available" || referencePickState === "selected") ? (
+                <CanvasReferenceNodeAction title={resourceLabel?.title || resourceLabel?.label || data.title} selected={referencePickState === "selected"} onClick={() => onPickReference(data.id)} />
             ) : null}
         </div>
     );
-}
+}, areCanvasNodePropsEqual);
 
-function useTaskElapsed(createdAt?: string) {
-    const [, setTick] = useState(0);
-    useEffect(() => {
-        if (!createdAt) return;
-        const timer = window.setInterval(() => setTick((value) => value + 1), 1000);
-        return () => window.clearInterval(timer);
-    }, [createdAt]);
-    if (!createdAt) return "刚刚";
-    const seconds = Math.max(0, Math.floor((Date.now() - new Date(createdAt).getTime()) / 1000));
-    if (seconds < 60) return `${seconds}秒`;
-    const minutes = Math.floor(seconds / 60);
-    return minutes < 60 ? `${minutes}分${seconds % 60}秒` : `${Math.floor(minutes / 60)}时${minutes % 60}分`;
-}
-
-function taskStatusLabel(status?: string) {
-    if (status === "queued") return "排队中";
-    if (status === "running") return "生成中";
-    if (status === "succeeded") return "任务已完成";
-    if (status === "failed") return "任务失败";
-    if (status === "cancelled") return "任务已取消";
-    return status ? String(status) : "等待任务状态";
-}
-
-function shortTaskId(id: string) {
-    if (id.length <= 20) return id;
-    return `${id.slice(0, 14)}...${id.slice(-4)}`;
-}
-
-function ErrorContent({ node, theme, onRetry }: Pick<NodeContentRendererProps, "node" | "theme" | "onRetry">) {
-    const moderationFailure = node.metadata?.generationErrorCode === CONTENT_MODERATION_ERROR_CODE || isContentModerationError(node.metadata?.errorDetails);
+function areCanvasNodePropsEqual(previous: CanvasNodeProps, next: CanvasNodeProps) {
     return (
-        <div className="flex max-w-[260px] flex-col items-center gap-3 px-5 text-center">
-            <div className="text-xs leading-5" style={{ color: theme.accent.danger }}>{node.metadata?.errorDetails || "生成失败"}</div>
-            {moderationFailure ? (
-                <div className="rounded-md border px-3 py-2 text-[11px] leading-4" style={{ background: theme.node.fill, borderColor: theme.toolbar.border, color: theme.node.muted }}>
-                    修改节点提示词后，可重新点击生成。
-                </div>
-            ) : (
-                <button
-                    type="button"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:scale-[1.02]"
-                    style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
-                    onClick={(event) => {
-                        event.stopPropagation();
-                        onRetry?.(node);
-                    }}
-                    onMouseDown={(event) => event.stopPropagation()}
-                >
-                    <RefreshCw className="size-3.5" />
-                    重试
-                </button>
-            )}
-        </div>
+        previous.data === next.data &&
+        previous.renderLOD === next.renderLOD &&
+        previous.dragOffset?.x === next.dragOffset?.x &&
+        previous.dragOffset?.y === next.dragOffset?.y &&
+        previous.scale === next.scale &&
+        previous.isSelected === next.isSelected &&
+        previous.isDimmed === next.isDimmed &&
+        previous.isBlank === next.isBlank &&
+        previous.mediaActive === next.mediaActive &&
+        previous.isRelated === next.isRelated &&
+        previous.isFocusRelated === next.isFocusRelated &&
+        previous.isConnectionTarget === next.isConnectionTarget &&
+        previous.isConnecting === next.isConnecting &&
+        previous.hideConnectionRails === next.hideConnectionRails &&
+        previous.connectionApproach?.x === next.connectionApproach?.x &&
+        previous.connectionApproach?.y === next.connectionApproach?.y &&
+        previous.forceInputMounted === next.forceInputMounted &&
+        previous.showImageInfo === next.showImageInfo &&
+        previous.disableMediaEffects === next.disableMediaEffects &&
+        previous.readOnly === next.readOnly &&
+        previous.resourceLabel === next.resourceLabel &&
+        previous.mentionReferences === next.mentionReferences &&
+        // 页面级 renderNodeContent 随任意业务状态重建；图片/视频/文本节点不调用它，比较它会让整屏节点陪跑重渲染。
+        (previous.renderNodeContent === next.renderNodeContent || !canvasNodeUsesCustomContent(next.data)) &&
+        previous.drawingProjectId === next.drawingProjectId &&
+        previous.batchCount === next.batchCount &&
+        previous.batchPreviewNodes === next.batchPreviewNodes &&
+        previous.batchExpanded === next.batchExpanded &&
+        previous.batchClosing === next.batchClosing &&
+        previous.batchOpening === next.batchOpening &&
+        previous.batchRecovering === next.batchRecovering &&
+        previous.batchPrimary === next.batchPrimary &&
+        previous.batchMotion?.x === next.batchMotion?.x &&
+        previous.batchMotion?.y === next.batchMotion?.y &&
+        previous.batchMotion?.index === next.batchMotion?.index &&
+        previous.onMouseDown === next.onMouseDown &&
+        previous.referencePickState === next.referencePickState &&
+        previous.onPickReference === next.onPickReference &&
+        previous.onHoverStart === next.onHoverStart &&
+        previous.onHoverEnd === next.onHoverEnd &&
+        previous.onConnectStart === next.onConnectStart &&
+        previous.onResize === next.onResize &&
+        previous.onTitleChange === next.onTitleChange &&
+        previous.onContentChange === next.onContentChange &&
+        previous.onToggleBatch === next.onToggleBatch &&
+        previous.onSetBatchPrimary === next.onSetBatchPrimary &&
+        previous.onRetry === next.onRetry &&
+        previous.onReloadResource === next.onReloadResource &&
+        previous.onOpenTaskDetails === next.onOpenTaskDetails &&
+        previous.onViewImage === next.onViewImage &&
+        previous.onReplaceMedia === next.onReplaceMedia &&
+        previous.onOpenTextEditor === next.onOpenTextEditor &&
+        previous.onOpenPrevis === next.onOpenPrevis &&
+        previous.onOpenDrawing === next.onOpenDrawing &&
+        previous.onContextMenu === next.onContextMenu
     );
 }
 
-function UnknownNodeContent({ theme }: Pick<NodeContentRendererProps, "theme">) {
+function ResourceLabelBadge({ reference }: { reference: CanvasResourceReference }) {
     return (
-        <div className="flex h-full w-full items-center justify-center text-sm" style={{ color: theme.node.placeholder }}>
-            未知节点
-        </div>
-    );
-}
-
-function TextContent({ node, theme, isEditingContent, textareaRef, mentionReferences, onContentChange, onStopEditing, onGenerateImage }: NodeContentRendererProps) {
-    const fontSize = node.metadata?.fontSize || 14;
-    const textStyle = { fontSize: `${fontSize}px`, lineHeight: `${Math.round(fontSize * 1.65)}px`, color: theme.node.text, boxSizing: "border-box" } as React.CSSProperties;
-
-    if (node.metadata?.document?.kind === "novel" && !isEditingContent) {
-        return <NovelDocumentContent node={node} theme={theme} />;
-    }
-
-    return (
-        <div className="flex h-full w-full flex-col overflow-hidden pt-8">
-            <button
-                type="button"
-                className="absolute right-3 top-3 z-20 inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium opacity-85 backdrop-blur-md transition hover:scale-[1.02] hover:opacity-100"
-                style={{ background: `${theme.toolbar.panel}dd`, borderColor: theme.node.stroke, color: theme.node.text }}
-                onClick={(event) => {
-                    event.stopPropagation();
-                    onGenerateImage?.(node);
-                }}
-                onMouseDown={(event) => event.stopPropagation()}
-                onPointerDown={(event) => event.stopPropagation()}
-                title="用文本生图"
-                aria-label="用文本生图"
-            >
-                <ImageIcon className="size-3.5" />
-                生图
-            </button>
-            {isEditingContent ? (
-                <CanvasResourceMentionTextarea
-                    ref={textareaRef}
-                    className="thin-scrollbar block h-full w-full resize-none overflow-y-auto whitespace-pre-wrap break-words border-none bg-transparent pl-4 pr-14 pt-0 pb-4 m-0 font-mono outline-none select-text appearance-none"
-                    style={textStyle}
-                    value={node.metadata?.content || ""}
-                    references={mentionReferences}
-                    highlightLabels={false}
-                    onChange={(value) => onContentChange(node.id, value)}
-                    onBlur={onStopEditing}
-                    onKeyDown={(event) => {
-                        if (event.key === "Escape") onStopEditing();
-                    }}
-                    onMouseDown={(event) => event.stopPropagation()}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onWheel={(event) => event.stopPropagation()}
-                />
-            ) : (
-                <div
-                    className="thin-scrollbar block h-full w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent pl-4 pr-14 pt-0 pb-4 font-mono"
-                    style={textStyle}
-                    onWheel={(event) => event.stopPropagation()}
-                >
-                    {node.metadata?.content || <span style={{ color: theme.node.placeholder }}>双击编辑文字</span>}
-                </div>
-            )}
-        </div>
-    );
-}
-
-function NovelDocumentContent({ node, theme }: { node: CanvasNodeData; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
-    const document = node.metadata?.document;
-    const plainText = document?.plainText || node.metadata?.content || "";
-    const excerpt = plainText.replace(/\s+/g, " ").trim().slice(0, 180);
-    return (
-        <div className="flex h-full w-full flex-col overflow-hidden p-4" style={{ color: theme.node.text }}>
-            <div className="mb-3 flex items-start gap-2">
-                <span className="grid size-8 shrink-0 place-items-center rounded-xl" style={{ background: `${theme.accent.primary}18`, color: theme.accent.primary }}><FileText className="size-4" /></span>
-                <div className="min-w-0">
-                    <div className="truncate text-sm font-semibold">{node.title || "小说"}</div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: theme.node.muted }}>小说文本节点 · 双击打开编辑</div>
-                </div>
-            </div>
-            <div className="min-h-0 flex-1 overflow-hidden rounded-xl border px-3 py-2.5 text-xs leading-6" style={{ background: theme.node.fill, borderColor: theme.node.stroke, color: theme.node.muted }}>
-                {excerpt || <span style={{ color: theme.node.placeholder }}>导入小说或开始写作…</span>}
-            </div>
-            <div className="mt-3 flex items-center gap-3 text-[10px]" style={{ color: theme.node.muted }}>
-                <span>{document?.characterCount || Array.from(plainText).length} 字</span>
-                <span>{document?.sourceFileName || "未导入文件"}</span>
-            </div>
-        </div>
-    );
-}
-
-function SkillContent({ node, theme }: NodeContentRendererProps) {
-    const skill = node.metadata?.skillSnapshot;
-    const tags = skill?.tags?.slice(0, 4) || [];
-    const template = skill?.template || node.metadata?.content || "";
-
-    return (
-        <div className="flex h-full w-full flex-col overflow-hidden p-4" style={{ color: theme.node.text }}>
-            <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                        <span className="grid size-8 shrink-0 place-items-center rounded-xl" style={{ background: `${theme.node.activeStroke}18`, color: theme.node.activeStroke }}>
-                            <BookOpenCheck className="size-4" />
-                        </span>
-                        <div className="min-w-0">
-                            <div className="truncate text-sm font-semibold">{skill?.name || node.title || "技能"}</div>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[11px]" style={{ color: theme.node.muted }}>
-                                <span>{skillCategoryLabel(skill?.category)}</span>
-                                <span>·</span>
-                                <span>{skillOutputModeLabel(skill?.outputMode)}</span>
-                                {skill?.version ? (
-                                    <>
-                                        <span>·</span>
-                                        <span>v{skill.version}</span>
-                                    </>
-                                ) : null}
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                <Sparkles className="mt-1 size-4 shrink-0 opacity-50" />
-            </div>
-
-            {skill?.description ? <div className="mt-3 line-clamp-2 text-xs leading-5" style={{ color: theme.node.muted }}>{skill.description}</div> : null}
-
-            <div className="thin-scrollbar mt-3 min-h-0 flex-1 overflow-hidden rounded-xl border px-3 py-2 text-xs leading-5" style={{ borderColor: theme.node.stroke, background: theme.node.panel, color: theme.node.text }}>
-                <div className="mb-1 font-semibold opacity-55">模板</div>
-                <div className="line-clamp-4 whitespace-pre-wrap break-words">{template || "未配置技能模板"}</div>
-            </div>
-
-            <div className="mt-3 flex flex-wrap gap-1.5">
-                {tags.length ? tags.map((tag) => (
-                    <span key={tag} className="rounded-md border px-1.5 py-0.5 text-[10px]" style={{ borderColor: theme.node.stroke, color: theme.node.muted }}>
-                        {tag}
-                    </span>
-                )) : <span className="text-[11px]" style={{ color: theme.node.muted }}>连接到生成配置节点后生效</span>}
-            </div>
-        </div>
-    );
-}
-
-function skillCategoryLabel(category?: string) {
-    if (category === "writing") return "剧情";
-    if (category === "storyboard") return "分镜";
-    if (category === "image") return "生图";
-    if (category === "video") return "视频";
-    return "通用";
-}
-
-function skillOutputModeLabel(mode?: string) {
-    if (mode === "json") return "JSON";
-    if (mode === "image_prompt") return "生图提示词";
-    if (mode === "workflow") return "工作流";
-    return "文本";
-}
-
-function ResourceLabelBadge({ reference, theme }: { reference: CanvasResourceReference; theme: CanvasTheme }) {
-    return (
-        <span className="pointer-events-none absolute right-2 top-2 z-30 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm" style={{ background: reference.active ? theme.accent.primary : "rgba(0,0,0,.35)", opacity: reference.active ? 1 : 0.75 }}>
+        <span className="canvas-node-resource-label pointer-events-none min-w-0 max-w-28 truncate rounded-md px-2 py-1 text-[var(--fs-tiny)] font-medium leading-none" title={reference.title || reference.label}>
             {reference.label}
         </span>
     );
 }
 
-function ResourceStorageBadge({ storageKey, active, align, theme }: { storageKey?: string; active: boolean; align: "left" | "right"; theme: CanvasTheme }) {
-    const location = resourceStorageLocation(storageKey);
-    const position = align === "right" ? "right-2" : "left-2";
-    const background = active ? (location === "local" ? "rgba(245,158,11,.9)" : theme.accent.primary) : "rgba(0,0,0,.35)";
+/** 图片节点绑定的素材库图片已通过方舟认证时显示【方舟真人认证】等标识；节点换过图片后认证不再对应，标识随之消失。 */
+function ArkCertificationBadge({ assetId, storageKey }: { assetId: string; storageKey?: string }) {
+    const asset = useAssetStore((state) => state.assets.find((item) => item.id === assetId));
+    const certification = asset?.arkCertification;
+    if (!asset || asset.kind !== "image" || !certification || !asset.arkAssetId || !arkAssetMatchesImage(asset, storageKey)) return null;
+    const expired = arkCertificationExpired(certification);
+    const title = `${translate("library.ark.canvas.tooltip", { group: certification.groupName || "", id: asset.arkAssetId })}\n${translate("library.ark.canvas.usage")}`;
     return (
-        <span className={`pointer-events-auto absolute ${position} top-2 z-30 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm`} style={{ background, opacity: active ? 1 : 0.75 }} title={resourceStorageTitle(storageKey)}>
+        <span className="pointer-events-auto inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[var(--fs-tiny)] font-medium leading-none" style={{ background: "rgba(0,0,0,.55)", color: "#ffffff" }} title={title}>
+            {expired ? <ShieldAlert aria-hidden className="size-3" style={{ color: "var(--status-warning)" }} /> : <ShieldCheck aria-hidden className="size-3" style={{ color: "var(--status-success)" }} />}
+            {translate(arkCertificationBadgeKey(certification))}
+        </span>
+    );
+}
+
+function ResourceStorageBadge({ storageKey, active, theme }: { storageKey?: string; active: boolean; theme: CanvasTheme }) {
+    const location = resourceStorageLocation(storageKey);
+    const background = active && location !== "local" ? theme.accent.primary : "var(--canvas-node-media-label-bg)";
+    return (
+        <span
+            className="pointer-events-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[length:var(--node-badge-fs)] font-medium leading-none"
+            style={{ background, color: active && location !== "local" ? theme.accent.onPrimary : "var(--canvas-node-media-label-ink)" }}
+            title={resourceStorageTitle(storageKey)}
+        >
+            {location === "local" ? <span className="size-1.5 rounded-full bg-[var(--status-warning)]" aria-hidden /> : null}
             {resourceStorageLabel(storageKey)}
         </span>
+    );
+}
+
+function MediaVersionBadge({ node, onOpen }: { node: CanvasNodeData; onOpen: () => void }) {
+    const total = node.metadata?.mediaVersions?.length || 0;
+    const current = currentMediaVersion(node);
+    const label = current ? `当前 V${current.number}，共 ${total} 个版本，打开版本历史` : `共 ${total} 个历史版本，打开版本历史`;
+    return (
+        <button
+            type="button"
+            className="canvas-node-tool-button canvas-node-resource-label inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[length:var(--fs-tiny)] font-semibold tabular-nums"
+            title={label}
+            aria-label={label}
+            onClick={(event) => {
+                event.stopPropagation();
+                onOpen();
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+        >
+            <History className="size-3" aria-hidden />
+            <span className="leading-none">
+                {current ? `V${current.number}` : "V–"}/{total}
+            </span>
+        </button>
+    );
+}
+
+// 精修画布：短剧侧已有更新的版本（例如流水线重新生成或在制作台上传），点击换成短剧当前的媒体。
+function DramaStaleBadge({ theme, onRefresh }: { theme: CanvasTheme; onRefresh?: () => void }) {
+    const label = "短剧侧已更新，点击同步最新版本";
+    return (
+        <button
+            type="button"
+            className="canvas-node-tool-button inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[length:var(--fs-tiny)] font-semibold disabled:cursor-default"
+            style={{ background: theme.toolbar.panel, borderColor: "color-mix(in srgb, var(--status-warning) 45%, transparent)", color: theme.node.text }}
+            title={label}
+            aria-label={label}
+            disabled={!onRefresh}
+            onClick={(event) => {
+                event.stopPropagation();
+                onRefresh?.();
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+        >
+            <span className="size-1.5 rounded-full" style={{ background: "var(--status-warning)" }} aria-hidden />
+            <span className="leading-none">短剧已更新</span>
+        </button>
+    );
+}
+
+function NodeLockBadge({ theme }: { theme: CanvasTheme }) {
+    return (
+        <span className="pointer-events-none grid size-7 shrink-0 place-items-center rounded-md border backdrop-blur" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.muted }} title="节点已锁定">
+            <Lock className="size-3.5" />
+        </span>
+    );
+}
+
+function BatchToggleBadge({ count, expanded, theme, onToggle }: { count: number; expanded: boolean; theme: CanvasTheme; onToggle: () => void }) {
+    return (
+        <button
+            type="button"
+            className="canvas-node-tool-button inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[length:var(--fs-tiny)] font-semibold"
+            style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
+            aria-expanded={expanded}
+            aria-label={`${expanded ? "收起" : "展开"}图片组，共 ${count} 张`}
+            onClick={(event) => {
+                event.stopPropagation();
+                onToggle();
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+        >
+            <span className="leading-none" style={{ color: theme.accent.primary }}>
+                {count}
+            </span>
+            <ChevronRight className={`size-3 opacity-55 motion-safe:transition-transform ${expanded ? "rotate-90" : ""}`} />
+        </button>
+    );
+}
+
+function BatchPrimaryBadge({ visible, selected, theme, onSelect }: { visible: boolean; selected: boolean; theme: CanvasTheme; onSelect: () => void }) {
+    return (
+        <button
+            type="button"
+            className={`canvas-node-tool-button inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[var(--fs-tiny)] font-medium backdrop-blur-md transition-opacity ${visible ? "opacity-100" : "pointer-events-none opacity-0"}`}
+            style={{ background: theme.toolbar.panel, borderColor: selected ? theme.accent.primary : theme.toolbar.border, color: selected ? theme.accent.primary : theme.node.text }}
+            aria-label={selected ? "当前主图" : "设置为主图"}
+            aria-pressed={selected}
+            onClick={(event) => {
+                event.stopPropagation();
+                onSelect();
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+        >
+            <Star className={`size-3 ${selected ? "fill-current" : ""}`} style={{ color: theme.accent.primary }} />
+            {selected ? "当前主图" : "主图"}
+        </button>
+    );
+}
+
+function BatchChildActionButton({ theme, label, icon, onClick, danger = false }: { theme: CanvasTheme; label: string; icon: ReactNode; onClick: () => void; danger?: boolean }) {
+    return (
+        <button
+            type="button"
+            data-canvas-no-zoom
+            className="canvas-node-inline-action grid size-8 place-items-center rounded-[var(--r-sm)] p-0 backdrop-blur-xl transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+            style={{ color: danger ? theme.accent.danger : theme.node.text, outlineColor: theme.accent.primary }}
+            title={label}
+            aria-label={label}
+            onClick={(event) => {
+                event.stopPropagation();
+                onClick();
+            }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+        >
+            {icon}
+        </button>
     );
 }
 
@@ -711,7 +750,7 @@ function AssetTagBadges({ tags, theme }: { tags: string[]; theme: (typeof canvas
             {tags.map((tag, index) => (
                 <span
                     key={`${tag}-${index}`}
-                    className="max-w-full truncate rounded-md border px-1.5 py-1 text-[10px] font-medium leading-none backdrop-blur-sm"
+                    className="max-w-full truncate rounded-md border px-2 py-1 text-[var(--fs-tiny)] font-medium leading-none backdrop-blur-sm"
                     style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
                 >
                     {tag.trim()}
@@ -721,328 +760,7 @@ function AssetTagBadges({ tags, theme }: { tags: string[]; theme: (typeof canvas
     );
 }
 
-function ImageNodeContent(props: NodeContentRendererProps) {
-    if (!props.node.metadata?.content && props.isBatchRoot) {
-        const content =
-            props.node.metadata?.status === "loading" ? (
-                <LoadingContent node={props.node} theme={props.theme} />
-            ) : props.node.metadata?.status === "error" ? (
-                <ErrorContent node={props.node} theme={props.theme} onRetry={props.onRetry} />
-            ) : (
-                <EmptyImageContent {...props} isBatchRoot={false} />
-            );
-        return (
-            <BatchFrame batchCount={props.batchCount} batchExpanded={props.batchExpanded} batchOpening={props.batchOpening} batchRecovering={props.batchRecovering} theme={props.theme} onToggleBatch={props.onToggleBatch}>
-                {content}
-            </BatchFrame>
-        );
-    }
-    if (!props.node.metadata?.content) return <EmptyImageContent {...props} />;
-
-    return (
-        <ImageContent
-            node={props.node}
-            theme={props.theme}
-            isBatchRoot={props.isBatchRoot}
-            batchCount={props.batchCount}
-            batchExpanded={props.batchExpanded}
-            batchOpening={props.batchOpening}
-            batchRecovering={props.batchRecovering}
-            onToggleBatch={props.onToggleBatch}
-            onSetBatchPrimary={props.onSetBatchPrimary}
-        />
-    );
-}
-
-function EmptyImageContent({ node, theme, isBatchRoot, batchCount, batchExpanded, batchOpening, batchRecovering, onToggleBatch }: NodeContentRendererProps) {
-    const isCharacterReference = node.metadata?.workflowKind === "character" && node.metadata?.characterView === "multi";
-    const content = (
-        <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
-            <div className="flex size-14 items-center justify-center rounded-2xl" style={{ background: theme.toolbar.activeBg }}>
-                <ImageIcon className="size-6 opacity-30" />
-            </div>
-            {isCharacterReference ? (
-                <div className="max-w-[80%] text-center">
-                    <div className="truncate text-xs font-medium" style={{ color: theme.node.muted }}>{node.metadata?.characterName || node.title}</div>
-                    <div className="mt-1 text-[10px] tracking-[0.12em] opacity-50">多视角参考 · 待生成</div>
-                </div>
-            ) : <span className="text-[10px] tracking-[0.18em] opacity-50">空图片节点</span>}
-        </div>
-    );
-    if (isBatchRoot)
-        return (
-            <BatchFrame batchCount={batchCount} batchExpanded={batchExpanded} batchOpening={batchOpening} batchRecovering={batchRecovering} theme={theme} onToggleBatch={onToggleBatch}>
-                {content}
-            </BatchFrame>
-        );
-    return content;
-}
-
-function VideoNodeContent({ node, theme, reduceMediaEffects }: NodeContentRendererProps) {
-    const videoRef = useRef<HTMLVideoElement>(null);
-    const playWhenReadyRef = useRef(false);
-    const { url, loading, load } = useNodeResourceUrl(node, false);
-    useEffect(() => {
-        if (!url || !playWhenReadyRef.current) return;
-        playWhenReadyRef.current = false;
-        void videoRef.current?.play().catch(() => undefined);
-    }, [url]);
-    if (!node.metadata?.content)
-        return (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
-                <Video className="size-7 opacity-35" />
-                <span className="text-sm">空视频节点</span>
-            </div>
-        );
-    if (!url) {
-        return <DeferredMediaLoad icon={loading ? <LoaderCircle className="size-5 animate-spin" /> : <Play className="size-5 fill-current" />} label={loading ? "正在缓存视频" : "加载并缓存视频"} disabled={loading} onClick={() => { playWhenReadyRef.current = true; void load(); }} />;
-    }
-    return <video ref={videoRef} src={url} controls preload={reduceMediaEffects ? "none" : "metadata"} className="h-full w-full rounded-[18px] bg-black object-contain" data-canvas-no-zoom />;
-}
-
-function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
-    const audioRef = useRef<HTMLAudioElement>(null);
-    const playWhenReadyRef = useRef(false);
-    const { url, loading, load } = useNodeResourceUrl(node, false);
-    useEffect(() => {
-        if (!url || !playWhenReadyRef.current) return;
-        playWhenReadyRef.current = false;
-        void audioRef.current?.play().catch(() => undefined);
-    }, [url]);
-    if (!node.metadata?.content)
-        return (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-2" style={{ color: theme.node.placeholder }}>
-                <Music2 className="size-7 opacity-35" />
-                <span className="text-sm">空音频节点</span>
-            </div>
-        );
-    if (!url) {
-        return <DeferredMediaLoad icon={loading ? <LoaderCircle className="size-5 animate-spin" /> : <Play className="size-5 fill-current" />} label={loading ? "正在缓存音频" : "加载并缓存音频"} disabled={loading} onClick={() => { playWhenReadyRef.current = true; void load(); }} />;
-    }
-    return (
-        <div className="flex h-full w-full flex-col justify-center gap-3 px-4" style={{ background: theme.node.fill, color: theme.node.text }}>
-            <div className="flex min-w-0 items-center gap-2 text-sm opacity-70">
-                <Music2 className="size-4 shrink-0" />
-                <span className="truncate">{node.title || "音频"}</span>
-            </div>
-            <audio ref={audioRef} src={url} controls preload="metadata" className="w-full" data-canvas-no-zoom />
-        </div>
-    );
-}
-
-function ImageContent({
-    node,
-    theme,
-    isBatchRoot,
-    batchCount,
-    batchExpanded,
-    batchOpening,
-    batchRecovering,
-    onToggleBatch,
-    onSetBatchPrimary,
-}: {
-    node: CanvasNodeData;
-    theme: CanvasTheme;
-    isBatchRoot: boolean;
-    batchCount: number;
-    batchExpanded: boolean;
-    batchOpening: boolean;
-    batchRecovering: boolean;
-    onToggleBatch?: () => void;
-    onSetBatchPrimary?: () => void;
-}) {
-    const isBatchChild = Boolean(node.metadata?.batchRootId);
-    const imageContainerRef = useRef<HTMLDivElement>(null);
-    const nearViewport = useNearViewport(imageContainerRef);
-    const { url, loading } = useNodeResourceUrl(node, nearViewport);
-
-    return (
-        <BatchFrame batchCount={isBatchRoot ? batchCount : 0} batchExpanded={batchExpanded} batchOpening={batchOpening} batchRecovering={batchRecovering} theme={theme} onToggleBatch={onToggleBatch}>
-            <div ref={imageContainerRef} className="h-full w-full overflow-hidden rounded-[16px]">
-                {url ? (
-                    <img
-                        src={url}
-                        alt={node.title}
-                        loading="lazy"
-                        decoding="async"
-                        draggable={false}
-                        onDragStart={(event) => event.preventDefault()}
-                        className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`}
-                    />
-                ) : <div className="grid size-full place-items-center" style={{ color: theme.node.muted }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5 opacity-45" />}</div>}
-            </div>
-            {isBatchRoot ? (
-                <button
-                    type="button"
-                    className="canvas-node-tool-button absolute right-2.5 top-2.5 z-30 flex h-8 items-center justify-center gap-1 rounded-full border px-2.5 text-xs font-semibold backdrop-blur-md"
-                    style={{ background: `${theme.toolbar.panel}d9`, borderColor: `${theme.toolbar.border}cc`, color: theme.node.text }}
-                    aria-label={batchExpanded ? "图片组已展开" : "图片组已收起"}
-                    onClick={(event) => {
-                        event.stopPropagation();
-                        onToggleBatch?.();
-                    }}
-                    onMouseDown={(event) => event.stopPropagation()}
-                    onPointerDown={(event) => event.stopPropagation()}
-                >
-                    <span className="leading-none" style={{ color: theme.accent.primary }}>{batchCount}</span>
-                    <ChevronRight className={`size-3.5 opacity-55 transition-transform ${batchExpanded ? "rotate-90" : ""}`} />
-                </button>
-            ) : null}
-            {isBatchChild ? (
-                <button
-                    type="button"
-                    className="canvas-node-tool-button absolute right-3 top-3 z-30 flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium opacity-0 backdrop-blur-md group-hover/batch:opacity-100"
-                    style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
-                    onClick={(event) => {
-                        event.stopPropagation();
-                        onSetBatchPrimary?.();
-                    }}
-                    onMouseDown={(event) => event.stopPropagation()}
-                    onPointerDown={(event) => event.stopPropagation()}
-                >
-                    <Star className="size-3.5" style={{ color: theme.accent.primary }} />
-                    设为主图
-                </button>
-            ) : null}
-        </BatchFrame>
-    );
-}
-
-function DeferredMediaLoad({ icon, label, disabled, onClick }: { icon: ReactNode; label: string; disabled: boolean; onClick: () => void }) {
-    return (
-        <button type="button" data-canvas-no-zoom className="flex size-full flex-col items-center justify-center gap-2 rounded-[16px] bg-black text-white/75 transition hover:text-white disabled:cursor-wait" disabled={disabled} onClick={(event) => { event.stopPropagation(); onClick(); }} onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
-            <span className="grid size-10 place-items-center rounded-full bg-white/10">{icon}</span>
-            <span className="text-xs font-medium">{label}</span>
-        </button>
-    );
-}
-
-function useNodeResourceUrl(node: CanvasNodeData, eager: boolean) {
-    const storageKey = node.metadata?.storageKey || "";
-    const fallback = node.metadata?.content || "";
-    const isRemoteResource = Boolean(resourceIdFromStorageKey(storageKey));
-    const [url, setUrl] = useState(isRemoteResource ? "" : fallback);
-    const [loading, setLoading] = useState(isRemoteResource && eager);
-
-    useEffect(() => {
-        let cancelled = false;
-        if (!isRemoteResource) {
-            setUrl(fallback);
-            setLoading(false);
-            return;
-        }
-        setUrl("");
-        setLoading(eager);
-        const resolve = eager ? cacheResourceObjectUrl(storageKey) : getCachedResourceObjectUrl(storageKey);
-        void resolve
-            .then((cached) => {
-                if (!cancelled) setUrl(cached || (eager ? fallback : ""));
-            })
-            .catch(() => {
-                if (!cancelled && eager) setUrl(fallback);
-            })
-            .finally(() => {
-                if (!cancelled) setLoading(false);
-            });
-        return () => {
-            cancelled = true;
-        };
-    }, [eager, fallback, isRemoteResource, storageKey]);
-
-    const load = useCallback(async () => {
-        if (url) return url;
-        if (!isRemoteResource) return fallback;
-        setLoading(true);
-        try {
-            const next = (await cacheResourceObjectUrl(storageKey)) || fallback;
-            setUrl(next);
-            return next;
-        } catch {
-            setUrl(fallback);
-            return fallback;
-        } finally {
-            setLoading(false);
-        }
-    }, [fallback, isRemoteResource, storageKey, url]);
-
-    return { url, loading, load };
-}
-
-function useNearViewport(ref: React.RefObject<Element | null>) {
-    const [nearViewport, setNearViewport] = useState(false);
-
-    useEffect(() => {
-        const element = ref.current;
-        if (!element || typeof IntersectionObserver === "undefined") {
-            setNearViewport(true);
-            return;
-        }
-        const observer = new IntersectionObserver(
-            (entries) => {
-                if (entries.some((entry) => entry.isIntersecting)) {
-                    setNearViewport(true);
-                    observer.disconnect();
-                }
-            },
-            { rootMargin: "600px" },
-        );
-        observer.observe(element);
-        return () => observer.disconnect();
-    }, [ref]);
-
-    return nearViewport;
-}
-
-function ImageInfoBar({ node }: { node: CanvasNodeData }) {
-    const width = Math.round(node.metadata?.naturalWidth || node.width);
-    const height = Math.round(node.metadata?.naturalHeight || node.height);
-    const size = formatBytes(node.metadata?.bytes || 0);
-    return (
-        <span className="ml-auto max-w-full shrink-0 truncate rounded-md bg-black/55 px-2 py-1 text-[11px] font-medium leading-none text-white backdrop-blur-sm">
-            {width} x {height}
-            {size ? ` · ${size}` : ""}
-        </span>
-    );
-}
-
-function BatchFrame({ batchCount, batchExpanded, batchOpening, batchRecovering, theme, onToggleBatch, children }: { batchCount: number; batchExpanded: boolean; batchOpening: boolean; batchRecovering: boolean; theme: CanvasTheme; onToggleBatch?: () => void; children: ReactNode }) {
-    const isBatchRoot = batchCount > 1;
-    return (
-        <div
-            className="group/batch relative h-full w-full overflow-visible"
-            onDoubleClick={
-                isBatchRoot
-                    ? (event) => {
-                          event.stopPropagation();
-                          onToggleBatch?.();
-                      }
-                    : undefined
-            }
-        >
-            {isBatchRoot ? (
-                <div className="pointer-events-none absolute inset-0 overflow-visible">
-                    {Array.from({ length: Math.min(batchCount - 1, 5) }).map((_, index) => (
-                        <div
-                            key={index}
-                            className="absolute rounded-[inherit] border shadow-[0_14px_34px_rgba(68,64,60,.16)] transition-all duration-300 group-hover/batch:translate-x-2"
-                            style={{
-                                inset: 0,
-                                background: `linear-gradient(135deg, ${theme.node.panel}, ${theme.node.fill})`,
-                                borderColor: theme.node.stroke,
-                                opacity: batchExpanded && !batchOpening ? 0.34 : 1,
-                                transform:
-                                    batchOpening || batchRecovering ? `translate(${54 + index * 22}px, ${20 + index * 12}px) rotate(${8 + index * 5}deg) scale(.98)` : `translate(${34 + index * 18}px, ${14 + index * 10}px) rotate(${6 + index * 4}deg)`,
-                                zIndex: -index - 1,
-                            }}
-                        />
-                    ))}
-                </div>
-            ) : null}
-            {children}
-        </div>
-    );
-}
-function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDown: (event: React.MouseEvent, corner: ResizeCorner) => void }) {
+function ResizeHandle({ corner, onPointerDown }: { corner: NodeResizeCorner; onPointerDown: (event: React.PointerEvent<HTMLDivElement>, corner: NodeResizeCorner) => void }) {
     const positionClass = {
         "top-left": "-left-[14px] -top-[14px] cursor-nwse-resize",
         "top-right": "-right-[14px] -top-[14px] cursor-nesw-resize",
@@ -1050,23 +768,269 @@ function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDo
         "bottom-right": "-bottom-[14px] -right-[14px] cursor-nwse-resize",
     }[corner];
 
-    return <div className={`absolute z-50 size-7 ${positionClass}`} onMouseDown={(event) => onMouseDown(event, corner)} />;
+    return <div data-resize-corner={corner} className={`absolute z-[var(--node-z-handle)] size-7 touch-none ${positionClass}`} onPointerDown={(event) => onPointerDown(event, corner)} onMouseDown={(event) => event.stopPropagation()} />;
 }
 
-function ConnectionHandleDot({ side, scale, visible, theme, onPointerDown }: { side: "left" | "right"; scale: number; visible: boolean; theme: CanvasTheme; onPointerDown: (event: React.PointerEvent) => void }) {
+const NODE_EXTERNAL_HEADER_MIN_SCALE = 0.35;
+
+function formatMediaDimensionLabel(node: CanvasNodeData, hasVisualMediaContent: boolean) {
+    const width = node.metadata?.naturalWidth;
+    const height = node.metadata?.naturalHeight;
+    if (!hasVisualMediaContent || !Number.isFinite(width) || !Number.isFinite(height) || !width || !height || width <= 0 || height <= 0) return null;
+    return `${Math.round(width)} × ${Math.round(height)}`;
+}
+
+function NodeExternalHeader({
+    node,
+    scale,
+    dimensionLabel,
+    active,
+    editable,
+    editing,
+    draft,
+    theme,
+    onDraftChange,
+    onEdit,
+    onCommit,
+    onCancel,
+}: {
+    node: CanvasNodeData;
+    scale: number;
+    dimensionLabel: string | null;
+    active: boolean;
+    editable: boolean;
+    editing: boolean;
+    draft: string;
+    theme: CanvasTheme;
+    onDraftChange: (value: string) => void;
+    onEdit: () => void;
+    onCommit: () => void;
+    onCancel: () => void;
+}) {
+    // 标题保持屏幕尺寸只适用于近景；远景继续反向缩放会遮住节点和连线。
+    if (scale < NODE_EXTERNAL_HEADER_MIN_SCALE && !editing) return null;
     const inverseScale = 1 / Math.max(scale, 0.05);
+    const Icon = nodeTypeIcon(node);
+    const screenWidth = node.width * scale;
+    const maxHeaderWidth = editing ? 220 : Math.min(240, Math.max(screenWidth, 88));
+    const showDimensions = dimensionLabel && screenWidth >= 176 && !editing;
 
     return (
         <div
-            className={`canvas-connection-handle absolute top-1/2 z-30 flex -translate-y-1/2 cursor-pointer items-center justify-center transition-opacity duration-150 ${
-                side === "left" ? "left-0 -translate-x-1/2" : "right-0 translate-x-1/2"
-            } ${visible ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"}`}
-            style={{ width: 40 * inverseScale, height: 40 * inverseScale }}
-            onPointerDown={onPointerDown}
+            data-node-kind={node.metadata?.workflowKind === "character" ? "character" : node.type}
+            className="canvas-node-external-header absolute bottom-full left-0 z-[var(--node-z-overlay)] flex h-6 items-center gap-1 overflow-hidden"
+            style={
+                {
+                    width: showDimensions ? "calc(var(--canvas-node-width) * var(--canvas-live-scale, 1))" : "max-content",
+                    maxWidth: showDimensions ? undefined : maxHeaderWidth,
+                    "--canvas-node-width": `${node.width}px`,
+                    borderRadius: "var(--r-sm)",
+                    color: active ? theme.node.text : theme.node.label,
+                    transform: `scale(var(--canvas-live-inverse-scale, ${inverseScale}))`,
+                    transformOrigin: "left bottom",
+                } as React.CSSProperties
+            }
+            onMouseDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
         >
-            <div className="canvas-node-tool-button grid place-items-center rounded-full border" style={{ width: 16 * inverseScale, height: 16 * inverseScale, borderWidth: inverseScale, background: theme.node.panel, borderColor: theme.accent.primary }}>
-                <span className="block rounded-full" style={{ width: 6 * inverseScale, height: 6 * inverseScale, background: theme.accent.primary }} />
+            <div className="flex min-w-0 items-center gap-1" style={{ maxWidth: maxHeaderWidth }}>
+                {screenWidth >= 100 && <Icon className="canvas-node-type-icon size-3 shrink-0" strokeWidth={1.8} />}
+                {editing ? (
+                    <input
+                        autoFocus
+                        aria-label="节点名称"
+                        value={draft}
+                        readOnly={!editable}
+                        className="canvas-node-title-input h-6 min-w-20 max-w-[190px] flex-1 rounded px-1 text-xs font-medium outline-none"
+                        style={{ background: theme.node.fill, color: theme.node.text }}
+                        onChange={(event) => onDraftChange(event.target.value)}
+                        onFocus={(event) => event.currentTarget.select()}
+                        onBlur={onCommit}
+                        onKeyDown={(event) => {
+                            event.stopPropagation();
+                            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                            if (event.key === "Enter") {
+                                event.preventDefault();
+                                event.currentTarget.blur();
+                            }
+                            if (event.key === "Escape") {
+                                event.preventDefault();
+                                onCancel();
+                            }
+                        }}
+                    />
+                ) : editable ? (
+                    <button
+                        type="button"
+                        className="group flex min-w-0 flex-1 items-center gap-1 rounded px-0.5 text-xs font-medium outline-none focus-visible:outline focus-visible:outline-1 focus-visible:-outline-offset-1"
+                        style={{ outlineColor: theme.node.muted }}
+                        onClick={onEdit}
+                        aria-label={`编辑节点名称：${node.title}`}
+                    >
+                        <span className="min-w-0 flex-1 truncate" title={node.title}>
+                            {node.title}
+                        </span>
+                        <Pencil className="size-2.5 shrink-0 opacity-45 motion-safe:transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" />
+                    </button>
+                ) : (
+                    <span className="min-w-0 flex-1 truncate text-xs font-medium" title={node.title} style={{ opacity: active ? 1 : 0.78 }}>
+                        {node.title}
+                    </span>
+                )}
             </div>
+            {showDimensions ? (
+                <span className="ml-auto shrink-0 whitespace-nowrap text-[length:var(--fs-micro)] leading-none tabular-nums" style={{ color: theme.node.muted }}>
+                    {dimensionLabel}
+                </span>
+            ) : null}
         </div>
+    );
+}
+
+function nodeTypeIcon(node: CanvasNodeData) {
+    if (node.metadata?.workflowKind === "character") return UserRound;
+    const type = node.type;
+    if (type === CanvasNodeType.Image) return ImageIcon;
+    if (type === CanvasNodeType.Video) return Video;
+    if (type === CanvasNodeType.Audio) return Music2;
+    if (type === CanvasNodeType.Drawing) return Pencil;
+    if (type === CanvasNodeType.Script) return Clapperboard;
+    if (type === CanvasNodeType.Config) return Settings2;
+    if (type === CanvasNodeType.Skill) return BookOpenCheck;
+    if (type === ART_CRITIQUE_NODE_TYPE) return ScanSearch;
+    return Type;
+}
+
+// 刚生成完成的出现动画窗口：覆盖图片解码等待和完成徽章的停留，过后撤掉标记，避免重复播放。
+const GENERATION_REVEAL_MS = 2600;
+
+/**
+ * 只有本次挂载期间亲眼看到“生成中 → 完成”的节点才播放出现动画与完成徽章；
+ * 刷新页面、滚动回视口或切换 LOD 重新挂载的已完成节点保持静止。
+ */
+function useGenerationReveal(status: string | undefined, disabled: boolean) {
+    const [observedStatus, setObservedStatus] = useState(status);
+    const [revealing, setRevealing] = useState(false);
+    if (observedStatus !== status) {
+        setObservedStatus(status);
+        if (observedStatus === "loading" && status === "success" && !disabled) setRevealing(true);
+    }
+    useEffect(() => {
+        if (!revealing) return;
+        const timer = window.setTimeout(() => setRevealing(false), GENERATION_REVEAL_MS);
+        return () => window.clearTimeout(timer);
+    }, [revealing]);
+    return revealing;
+}
+
+// 节点状态徽章（对应 #97 决策2：左上角状态指示）。生成中/失败只用于内容区不自带状态的节点。
+function NodeStatusBadge({ status }: { status: "loading" | "success" | "error" }) {
+    if (status === "loading") {
+        return (
+            <div className="canvas-node-status-chip" data-tone="loading" role="status">
+                <span className="canvas-node-status-chip-dot" aria-hidden="true" />
+                生成中
+            </div>
+        );
+    }
+    if (status === "error") {
+        return (
+            <div className="canvas-node-status-chip" data-tone="error">
+                <AlertCircle aria-hidden="true" strokeWidth={2} />
+                生成失败
+            </div>
+        );
+    }
+    return (
+        <div className="canvas-node-status-chip" data-tone="success" role="status">
+            <Check aria-hidden="true" strokeWidth={2.5} />
+            已完成
+        </div>
+    );
+}
+
+function ConnectionSideRail({ side, theme, compact, visible, onPointerDown }: { side: "left" | "right"; theme: CanvasTheme; compact: boolean; visible: boolean; onPointerDown: (event: React.PointerEvent, anchorRatio: number) => void }) {
+    const handleRef = useRef<HTMLSpanElement>(null);
+    const [railHovered, setRailHovered] = useState(false);
+    // 缩略图旁的热区不能盖住相邻图片；正常节点吸附范围收小，加号靠近节点边缘。
+    const railSize = compact ? 24 : 48;
+    const handleSize = compact ? 16 : 20;
+    const sideOffset = compact ? 0 : side === "left" ? 9 : -9;
+
+    const resetHandle = useCallback(() => {
+        if (!handleRef.current) return;
+        handleRef.current.style.transform = `translate(${sideOffset}px, 0) scale(1)`;
+    }, [sideOffset]);
+
+    const updateHandle = (event: React.PointerEvent<HTMLButtonElement>) => {
+        if (compact) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        const width = Math.max(bounds.width, 1);
+        const height = Math.max(bounds.height, 1);
+        const followLimit = 16;
+        const offsetX = Math.max(-followLimit, Math.min(followLimit, event.clientX - (bounds.left + width / 2)));
+        const offsetY = Math.max(-followLimit, Math.min(followLimit, event.clientY - (bounds.top + height / 2)));
+        const focus = 1 + Math.max(0, 1 - Math.hypot(offsetX, offsetY) / followLimit) * 0.1;
+        if (handleRef.current) handleRef.current.style.transform = `translate(${offsetX}px, ${offsetY}px) scale(${focus})`;
+    };
+
+    return (
+        <button
+            ref={visible || railHovered ? registerCanvasScreenControl : undefined}
+            type="button"
+            data-canvas-connection-rail={side}
+            className={`group pointer-events-auto absolute top-1/2 z-[var(--node-z-overlay)] flex -translate-y-1/2 items-center justify-center touch-none cursor-crosshair rounded-full outline-none transition-opacity duration-150 focus-visible:opacity-100 ${visible || railHovered ? "opacity-100" : "opacity-0"}`}
+            style={{
+                width: railSize,
+                height: `min(100%, ${railSize}px)`,
+                transform: CANVAS_SCREEN_CONTROL_SCALE,
+                transformOrigin: side === "left" ? "right center" : "left center",
+                ...(side === "left" ? { right: "100%" } : { left: "100%" }),
+            }}
+            onPointerEnter={(event) => {
+                setRailHovered(true);
+                updateHandle(event);
+            }}
+            onPointerMove={updateHandle}
+            onPointerLeave={() => {
+                setRailHovered(false);
+                resetHandle();
+            }}
+            onPointerDown={(event) => onPointerDown(event, 0.5)}
+            aria-label={`${side === "left" ? "输入" : "输出"}连接点，单击创建节点或拖动连线`}
+        >
+            <span
+                ref={handleRef}
+                className="absolute left-1/2 top-1/2 block motion-safe:transition-transform duration-150 ease-out group-hover:brightness-125 group-focus-visible:brightness-125"
+                style={{
+                    width: handleSize,
+                    height: handleSize,
+                    marginLeft: -handleSize / 2,
+                    marginTop: -handleSize / 2,
+                    transform: `translate(${sideOffset}px, 0) scale(1)`,
+                    transformOrigin: "center",
+                }}
+            >
+                <svg
+                    aria-hidden="true"
+                    className="block"
+                    width={handleSize}
+                    height={handleSize}
+                    viewBox="0 0 20 20"
+                    fill="none"
+                    style={{
+                        position: "absolute",
+                        left: "50%",
+                        top: "50%",
+                        marginLeft: -handleSize / 2,
+                        marginTop: -handleSize / 2,
+                    }}
+                >
+                    <circle cx="10" cy="10" r="9.35" fill={theme.spatial.elevated} />
+                    <circle cx="10" cy="10" r="9.35" stroke={theme.node.activeStroke} strokeWidth="1.2" />
+                    <path d="M10 6.5v7M6.5 10h7" stroke={theme.node.activeStroke} strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+            </span>
+        </button>
     );
 }

@@ -1,136 +1,224 @@
-import { useEffect, useMemo, useState } from "react";
-import { Empty, Input, Modal, Pagination, Tag } from "antd";
-import { Search } from "lucide-react";
+import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
 
-import { cn } from "@/lib/utils";
+import { projectCharacterToInsertPayload } from "@/components/canvas/canvas-project-asset-modal";
+import { getCharacter } from "@/services/api/projects";
+
+import { AssetLibraryPickerModal, type AssetLibraryPickerItem } from "@/components/assets/asset-library-picker-modal";
+import { useExternalAssetSources } from "@/hooks/use-external-asset-sources";
+import { translate } from "@/i18n";
+import { ASSET_CATEGORY_LABELS, normalizeAssetCategory } from "@/lib/asset-category";
+import type { ExternalAssetPickerReference } from "@/lib/plugins/plugin-types";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { fetchOfficialAssetReference, type OfficialAsset, type OfficialAssetReference } from "@/services/api/official-assets";
+import { resourceFileUrl } from "@/services/api/resources";
+import { compileCharacterReferencePrompt } from "@/lib/canvas/canvas-character-reference";
 
-export type InsertAssetPayload = { kind: "text"; content: string; title: string } | { kind: "image"; dataUrl: string; title: string; storageKey?: string } | { kind: "video"; url: string; title: string; storageKey?: string; width?: number; height?: number };
+type InsertableAsset = Extract<Asset, { kind: "text" | "image" | "video" | "audio" }>;
+
+export type InsertAssetPayload = { originalFileName?: string } & (
+    | { kind: "text"; content: string; title: string; assetId?: string }
+    | { kind: "image"; dataUrl: string; title: string; url?: string; storageKey?: string; width?: number; height?: number; bytes?: number; mimeType?: string; assetId?: string; officialAssetId?: string }
+    | { kind: "video"; url: string; title: string; storageKey?: string; width?: number; height?: number; durationMs?: number; hasAudio?: boolean; bytes?: number; mimeType?: string; assetId?: string; officialAssetId?: string }
+    | { kind: "audio"; url: string; title: string; storageKey?: string; durationMs?: number; bytes?: number; mimeType?: string; assetId?: string; officialAssetId?: string }
+    | {
+          kind: "character";
+          title: string;
+          assetId: string;
+          versionId: string;
+          prompt: string;
+          aliases: string[];
+          definition: Record<string, unknown>;
+          coverUrl?: string;
+          visualStatus: string;
+          voiceStatus: string;
+          voiceName?: string;
+          voiceSampleResourceId?: string;
+          voiceProfile?: { name: string; provider: string; language: string; timbre: string };
+          voiceInstructions?: string;
+          officialAssetId?: string;
+          officialCharacterSnapshot?: OfficialAssetReference["character"];
+      }
+);
 
 type Props = {
     open: boolean;
-    defaultTab?: string;
-    onInsert: (payload: InsertAssetPayload) => void;
+    multiple?: boolean;
+    onInsert: (payloads: InsertAssetPayload[]) => Promise<void> | void;
     onClose: () => void;
 };
 
-export function AssetPickerModal({ open, onInsert, onClose }: Props) {
-    return (
-        <Modal title="选择素材" open={open} onCancel={onClose} footer={null} width={860} destroyOnHidden styles={{ body: { padding: "0 24px 24px", minHeight: 480 } }}>
-            <MyAssetsTab onInsert={onInsert} />
-        </Modal>
-    );
-}
-
-const PAGE_SIZE = 8;
-
-const kindOptions = [
-    { label: "全部", value: "all" },
-    { label: "文本", value: "text" },
-    { label: "图片", value: "image" },
-    { label: "视频", value: "video" },
-];
-
-function PickerCard({ title, kind, cover, onClick }: { title: string; kind: string; cover: string; onClick: () => void }) {
-    return (
-        <button
-            type="button"
-            className="group relative cursor-pointer overflow-hidden rounded-lg border border-stone-200 bg-white text-left transition hover:border-stone-400 hover:shadow-md dark:border-stone-700 dark:bg-stone-900 dark:hover:border-stone-500"
-            onClick={onClick}
-        >
-            {cover ? (
-                <img src={cover} alt={title} loading="lazy" decoding="async" className="aspect-[4/3] w-full object-cover" />
-            ) : (
-                <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 p-3 text-center text-xs leading-5 text-stone-500 dark:bg-stone-800 dark:text-stone-400">{title}</div>
-            )}
-            <div className="p-2.5">
-                <div className="flex items-center justify-between gap-2">
-                    <span className="line-clamp-1 text-xs font-medium text-stone-800 dark:text-stone-200">{title}</span>
-                    <Tag className="m-0 shrink-0 text-[10px]">{kind === "image" ? "图片" : kind === "video" ? "视频" : "文本"}</Tag>
-                </div>
-            </div>
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-stone-950/0 text-sm font-medium text-white opacity-0 transition group-hover:bg-stone-950/55 group-hover:opacity-100">插入</div>
-        </button>
-    );
-}
-
-function MyAssetsTab({ onInsert }: { onInsert: (payload: InsertAssetPayload) => void }) {
+export function AssetPickerModal({ open, multiple = true, onInsert, onClose }: Props) {
+    const { t } = useTranslation();
     const assets = useAssetStore((state) => state.assets);
-    const [keyword, setKeyword] = useState("");
-    const [kindFilter, setKindFilter] = useState("all");
-    const [page, setPage] = useState(1);
+    const externalAssetSources = useExternalAssetSources(open);
+    const insertableAssets = useMemo(() => assets.filter((asset): asset is InsertableAsset => asset.kind === "text" || asset.kind === "image" || asset.kind === "video" || asset.kind === "audio"), [assets]);
+    const items = useMemo<AssetLibraryPickerItem[]>(
+        () => [
+            ...insertableAssets.map((asset) => ({
+                id: asset.id,
+                title: asset.title,
+                category: normalizeAssetCategory(asset.category),
+                archived: asset.status === "archived",
+                kindLabel: t(asset.kind === "image" ? "canvasA.media.image" : asset.kind === "video" ? "canvasA.media.video" : asset.kind === "audio" ? "canvasA.media.audio" : "canvasA.media.text"),
+                mediaKind: asset.kind,
+                asset,
+                searchText: (asset.tags || []).join(" "),
+            })),
+            ...externalAssetSources.items,
+        ],
+        [externalAssetSources.items, insertableAssets, t],
+    );
 
-    const filtered = useMemo(() => {
-        const query = keyword.trim().toLowerCase();
-        return assets
-            .filter((a) => a.kind === "text" || a.kind === "image" || a.kind === "video")
-            .filter((a) => kindFilter === "all" || a.kind === kindFilter)
-            .filter((a) => !query || [a.title, ...(a.tags || [])].join(" ").toLowerCase().includes(query));
-    }, [assets, keyword, kindFilter]);
-
-    const visible = useMemo(() => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), [filtered, page]);
-
-    useEffect(() => {
-        const maxPage = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-        setPage((v) => Math.min(v, maxPage));
-    }, [filtered.length]);
-
-    const handleInsert = (asset: Asset) => {
-        if (asset.kind === "model") return;
-        if (asset.kind === "text") {
-            onInsert({ kind: "text", content: asset.data.content, title: asset.title });
-        } else {
-            onInsert(asset.kind === "video" ? { kind: "video", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title, width: asset.data.width, height: asset.data.height } : { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title });
-        }
-    };
+    const categoryLabels: Record<string, string> = { all: t("canvasA.assetPicker.allAssets"), ...ASSET_CATEGORY_LABELS, archived: t("canvasA.assetPicker.trash") };
 
     return (
-        <div className="space-y-4">
-            <div className="flex flex-wrap items-center gap-3">
-                <Input
-                    className="w-56"
-                    size="small"
-                    prefix={<Search className="size-3.5 text-stone-400" />}
-                    placeholder="搜索素材"
-                    value={keyword}
-                    allowClear
-                    onChange={(e) => {
-                        setPage(1);
-                        setKeyword(e.target.value);
-                    }}
-                />
-                <div className="flex gap-1.5">
-                    {kindOptions.map((opt) => (
-                        <Tag.CheckableTag
-                            key={opt.value}
-                            checked={kindFilter === opt.value}
-                            className={cn("prompt-filter-tag", kindFilter === opt.value && "is-active")}
-                            onChange={() => {
-                                setPage(1);
-                                setKindFilter(opt.value);
-                            }}
-                        >
-                            {opt.label}
-                        </Tag.CheckableTag>
-                    ))}
-                </div>
-            </div>
-
-            {visible.length ? (
-                <div className="grid grid-cols-4 gap-3">
-                    {visible.map((asset) => (
-                        <PickerCard key={asset.id} title={asset.title} kind={asset.kind} cover={asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "")} onClick={() => handleInsert(asset)} />
-                    ))}
-                </div>
-            ) : (
-                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有素材" className="py-12" />
-            )}
-
-            {filtered.length > PAGE_SIZE && (
-                <div className="flex justify-center">
-                    <Pagination size="small" current={page} pageSize={PAGE_SIZE} total={filtered.length} onChange={setPage} showSizeChanger={false} />
-                </div>
-            )}
-        </div>
+        <AssetLibraryPickerModal
+            remoteLibrary
+            allowCharacters
+            acceptRemoteItems
+            open={open}
+            mediaKinds={["image", "video", "audio", "text"]}
+            items={items}
+            categoryLabels={{ ...categoryLabels, ...externalAssetSources.categoryLabels }}
+            folders={externalAssetSources.folders}
+            footerNote={externalAssetSources.error || undefined}
+            multiple={multiple}
+            confirmLabel={(count) => (count ? t("canvasA.assetPicker.insertSelectedCount", { count }) : t("canvasA.assetPicker.insertSelected"))}
+            emptyDescription={t("canvasA.assetPicker.emptyDescription")}
+            onClose={onClose}
+            onConfirm={async (ids, pickedItems) => {
+                await onInsert(await assetPickerSelectionToInsertPayloads(ids, pickedItems || items));
+                onClose();
+            }}
+        />
     );
+}
+
+/** 选择结果转画布插入：角色卡需要读一次当前版本（形象、声音、设定），其它素材同步转换。 */
+export async function assetPickerSelectionToInsertPayloads(ids: string[], items: AssetLibraryPickerItem[]): Promise<InsertAssetPayload[]> {
+    const itemsById = new Map(items.map((item) => [item.id, item]));
+    return Promise.all(
+        ids.map(async (id) => {
+            const item = itemsById.get(id);
+            if (item?.asset?.kind === "entity") {
+                const detail = await getCharacter(item.asset.id);
+                return projectCharacterToInsertPayload({ ...detail.asset, character: detail.character });
+            }
+            if (item?.officialAsset) return officialAssetToInsertPayload(item.officialAsset);
+            return assetPickerItemsToInsertPayloads([id], items)[0];
+        }),
+    );
+}
+
+export function assetPickerItemsToInsertPayloads(ids: string[], items: AssetLibraryPickerItem[]): InsertAssetPayload[] {
+    const itemsById = new Map(items.map((item) => [item.id, item]));
+    return ids.map((id) => {
+        const pickerItem = itemsById.get(id);
+        if (!pickerItem) throw new Error(translate("canvasA.assetPicker.missing"));
+        if (pickerItem.external) return externalAssetToInsertPayload(pickerItem.external);
+        if (pickerItem.officialAsset) throw new Error("官方素材需要异步读取，请重新确认选择");
+        const asset = pickerItem.asset;
+        if (!asset || (asset.kind !== "text" && asset.kind !== "image" && asset.kind !== "video" && asset.kind !== "audio")) {
+            throw new Error(translate("canvasA.assetPicker.notInsertable", { title: pickerItem.title }));
+        }
+        return { ...localAssetToInsertPayload(asset), originalFileName: typeof asset.metadata?.originalFileName === "string" ? asset.metadata.originalFileName : undefined };
+    });
+}
+
+export async function officialAssetToInsertPayload(asset: OfficialAsset): Promise<InsertAssetPayload> {
+    const reference = await fetchOfficialAssetReference(asset.id);
+    if (reference.mediaType === "entity") return officialCharacterToInsertPayload(asset, reference);
+    if (reference.mediaType === "video") {
+        return {
+            kind: "video",
+            url: "",
+            title: reference.title || asset.title,
+            storageKey: reference.storageKey,
+            officialAssetId: reference.officialAssetId,
+            width: asset.width,
+            height: asset.height,
+            durationMs: asset.durationMs,
+            bytes: asset.size,
+            mimeType: "video/mp4",
+        };
+    }
+    return { kind: "image", dataUrl: "", title: reference.title || asset.title, storageKey: reference.storageKey, officialAssetId: reference.officialAssetId, width: asset.width, height: asset.height, bytes: asset.size, mimeType: "image/png" };
+}
+
+function officialCharacterToInsertPayload(asset: OfficialAsset, reference: OfficialAssetReference): InsertAssetPayload {
+    const snapshot = reference.character;
+    if (!snapshot?.definition || typeof snapshot.definition !== "object") throw new Error("官方角色卡信息不完整，请联系管理员");
+    const representations = snapshot.representations || [];
+    const cover = representations.find((item) => item.role === "turnaround_sheet") || representations.find((item) => item.role === "primary") || representations.find((item) => item.role === "front") || representations.find((item) => item.resourceId);
+    const profile = snapshot.voice?.profile;
+    return {
+        kind: "character",
+        title: reference.title || asset.title,
+        assetId: "",
+        officialAssetId: reference.officialAssetId,
+        officialCharacterSnapshot: snapshot,
+        versionId: snapshot.versionId || "",
+        prompt: compileCharacterReferencePrompt(reference.title || asset.title, snapshot.definition),
+        aliases: Array.isArray(snapshot.definition.aliases) ? snapshot.definition.aliases.filter((alias): alias is string => typeof alias === "string") : [],
+        definition: snapshot.definition,
+        coverUrl: cover?.resourceId ? resourceFileUrl(cover.resourceId) : undefined,
+        visualStatus: snapshot.visualStatus || "ready",
+        voiceStatus: snapshot.voiceStatus || "missing",
+        voiceName: profile?.name,
+        voiceSampleResourceId: profile?.sampleResourceId,
+        voiceProfile: profile?.name ? { name: profile.name, provider: profile.provider || "", language: profile.language || "", timbre: profile.timbre || "" } : undefined,
+        voiceInstructions: snapshot.voice?.instructions,
+    };
+}
+
+function localAssetToInsertPayload(asset: InsertableAsset): InsertAssetPayload {
+    if (asset.kind === "text") return { kind: "text", content: asset.data.content, title: asset.title, assetId: asset.id };
+    if (asset.kind === "audio") return { kind: "audio", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title, durationMs: asset.data.durationMs, bytes: asset.data.bytes, mimeType: asset.data.mimeType, assetId: asset.id };
+    if (asset.kind === "video")
+        return {
+            kind: "video",
+            url: asset.data.url,
+            storageKey: asset.data.storageKey,
+            title: asset.title,
+            width: asset.data.width,
+            height: asset.data.height,
+            durationMs: asset.data.durationMs,
+            hasAudio: asset.data.hasAudio,
+            bytes: asset.data.bytes,
+            mimeType: asset.data.mimeType,
+            assetId: asset.id,
+        };
+    return {
+        kind: "image",
+        ...imageAssetInsertSource(asset.data),
+        title: asset.title,
+        width: asset.data.width,
+        height: asset.data.height,
+        bytes: asset.data.bytes,
+        mimeType: asset.data.mimeType,
+        assetId: asset.id,
+    };
+}
+
+/**
+ * 导入素材的 media 可能只是外部 URL（例如 LibTV 导入）。把它当 dataUrl 走上传，
+ * 会在插入时生成一份新资源，但素材记录仍引用旧图片来源，画布媒体与 assetId 随即
+ * 不一致，服务端会反复判为「媒体尚未进入素材库」。外部 URL 直接作为节点内容插入，
+ * 与画布导入和素材托盘拖入保持一致；资源键和内嵌 data URL 仍按原流程处理。
+ */
+export function imageAssetInsertSource(data: { storageKey?: string; dataUrl: string }) {
+    const externalUrl = !data.storageKey && /^https?:\/\//i.test(data.dataUrl) ? data.dataUrl : undefined;
+    return externalUrl ? { dataUrl: "", url: externalUrl, storageKey: data.storageKey } : { dataUrl: data.dataUrl, url: undefined, storageKey: data.storageKey };
+}
+
+export function externalAssetToInsertPayload(reference: ExternalAssetPickerReference): InsertAssetPayload {
+    const item = reference.item;
+    const url = item.fileUrl || "";
+    if (!url) throw new Error(translate("canvasA.assetPicker.externalUnreadable", { title: item.title }));
+    const assetId = `external:${reference.sourceId}:${item.id}`;
+    if (item.kind === "image") return { kind: "image", dataUrl: url, url, title: item.title || translate("canvasA.assetPicker.defaultImageTitle"), width: item.width, height: item.height, bytes: item.bytes, mimeType: item.mimeType, assetId };
+    if (item.kind === "video") return { kind: "video", url, title: item.title, width: item.width, height: item.height, bytes: item.bytes, mimeType: item.mimeType, assetId };
+    if (item.kind === "audio") return { kind: "audio", url, title: item.title, bytes: item.bytes, mimeType: item.mimeType, assetId };
+    throw new Error(translate("canvasA.assetPicker.notInsertableMedia", { title: item.title }));
 }

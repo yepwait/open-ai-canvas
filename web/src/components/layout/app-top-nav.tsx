@@ -1,81 +1,164 @@
-import { Menu } from "lucide-react";
-import { Link, useLocation } from "react-router";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { useLocation, useNavigate } from "react-router";
+import { useTranslation } from "react-i18next";
 
-import { navigationTools, type NavigationToolSlug } from "@/constant/navigation-tools";
-import { AppConfigModal } from "@/components/layout/app-config-modal";
-import { MobileNavDrawer } from "@/components/layout/mobile-nav-drawer";
-import { UserStatusActions } from "@/components/layout/user-status-actions";
-import { cn } from "@/lib/utils";
-import { useState } from "react";
+import { BannerAnnouncementsSlider } from "@/components/layout/banner-announcements-slider";
 import { ModelSetupGuide } from "@/components/layout/model-setup-guide";
+import { WorkspaceSidebarNav } from "@/components/layout/workspace-sidebar-nav";
+import { readWorkspaceSidebarCollapsed, writeWorkspaceSidebarCollapsed } from "@/components/layout/workspace-sidebar-state";
+import { WorkspaceTopBar } from "@/components/layout/workspace-top-bar";
+import { WorkspaceTopBarExtensionProvider } from "@/components/layout/workspace-top-bar-extension";
+import { WorkspaceStorageLimitNotice } from "@/components/layout/workspace-storage-limit-notice";
+import { WorkspaceWalletHost } from "@/components/layout/workspace-wallet-modal";
+import { GenerationSuccessNotifier } from "@/components/layout/generation-success-notifier";
+import { useWorkspaceDocumentTitle } from "@/hooks/use-workspace-document-title";
+import { useMediaQuery } from "@/hooks/use-media-query";
+import { cn } from "@/lib/utils";
+import { isSpatialWorkbenchPath, workspacePagePath } from "@/lib/workspace-routes";
 
-export function AppTopNav() {
-    const { pathname } = useLocation();
-    const [mobileNavOpen, setMobileNavOpen] = useState(false);
-    const hideHeader = pathname.startsWith("/admin") || /^\/canvas\/[^/]+/.test(pathname);
-    const slug = pathname.split("/").filter(Boolean)[0];
-    const activeToolSlug = navigationTools.some((tool) => tool.slug === slug) ? (slug as NavigationToolSlug) : undefined;
+const WorkspaceCommandPalette = lazy(() => import("@/components/layout/workspace-command-palette").then((module) => ({ default: module.WorkspaceCommandPalette })));
+
+export function AppWorkspaceShell({ children }: { children: ReactNode }) {
+    const { t } = useTranslation();
+    const { pathname, search } = useLocation();
+    const navigate = useNavigate();
+    const [mobileSidebarExpanded, setMobileSidebarExpanded] = useState(false);
+    const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(readWorkspaceSidebarCollapsed);
+    const [paletteOpen, setPaletteOpen] = useState(false);
+    const mobileViewport = useMediaQuery("(max-width: 1023px)");
+    useWorkspaceDocumentTitle();
+
+    const pagePath = workspacePagePath(pathname);
+    const dramaStudio = pagePath !== "/projects/new" && /^\/projects\/[^/]+(?:\/e\/[^/]+)?$/.test(pagePath);
+    const params = new URLSearchParams(search);
+    const episodeCut = dramaStudio && pagePath.includes("/e/") && params.get("tab") === "final" && !["cast", "inbox", "settings"].includes(params.get("view") ?? "");
+    const hideChrome = pathname.startsWith("/admin") || /^\/canvas\/[^/]+/.test(pagePath) || dramaStudio;
+    const showGlobalTopBar = !hideChrome;
+    const spatialWorkbench = isSpatialWorkbenchPath(pathname);
+    const creationWorkspace = pagePath === "/" || pagePath === "/create";
+    const studioAurora = !hideChrome && !spatialWorkbench && !creationWorkspace && !pathname.startsWith("/login") && !pathname.startsWith("/register");
+    const teamWorkspace = pathname.startsWith("/teams/");
+    const effectiveSidebarCollapsed = !mobileViewport && desktopSidebarCollapsed;
+
+    useEffect(() => {
+        setMobileSidebarExpanded(false);
+    }, [pathname, search, mobileViewport]);
+
+    useEffect(() => {
+        if (!mobileViewport || !mobileSidebarExpanded) return;
+        const closeOnEscape = (event: KeyboardEvent) => {
+            if (event.key !== "Escape" || event.defaultPrevented) return;
+            setMobileSidebarExpanded(false);
+            document.querySelector<HTMLButtonElement>(".app-workspace-mobile-menu")?.focus();
+        };
+        window.addEventListener("keydown", closeOnEscape);
+        return () => window.removeEventListener("keydown", closeOnEscape);
+    }, [mobileViewport, mobileSidebarExpanded]);
+
+    const toggleSidebar = () => {
+        if (mobileViewport) {
+            setMobileSidebarExpanded((current) => !current);
+            return;
+        }
+        setDesktopSidebarCollapsed((current) => {
+            const next = !current;
+            writeWorkspaceSidebarCollapsed(next);
+            return next;
+        });
+    };
+
+    const expandDesktopSidebar = () => {
+        setDesktopSidebarCollapsed(false);
+        writeWorkspaceSidebarCollapsed(false);
+    };
+
+    const collapseDesktopSidebar = () => {
+        if (mobileViewport) {
+            setMobileSidebarExpanded(false);
+            return;
+        }
+        setDesktopSidebarCollapsed(true);
+        writeWorkspaceSidebarCollapsed(true);
+    };
+
+    const handleNavClick = () => {
+        if (mobileViewport) setMobileSidebarExpanded(false);
+    };
+
+    // ⌘K / Ctrl+K 全局呼出搜索面板。
+    useEffect(() => {
+        const handler = (event: KeyboardEvent) => {
+            if (teamWorkspace) return;
+            if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+                event.preventDefault();
+                setPaletteOpen((open) => !open);
+            }
+        };
+        window.addEventListener("keydown", handler);
+        return () => window.removeEventListener("keydown", handler);
+    }, [teamWorkspace]);
+
+    useEffect(() => {
+        const handleWorkspaceNavigation = (rawEvent: Event) => {
+            const event = rawEvent as CustomEvent<{ to?: string }>;
+            if (!event.detail?.to) return;
+            event.preventDefault();
+            navigate(event.detail.to);
+        };
+        window.addEventListener("workspace:navigate", handleWorkspaceNavigation);
+        return () => window.removeEventListener("workspace:navigate", handleWorkspaceNavigation);
+    }, [navigate]);
 
     return (
         <>
-            {!hideHeader ? (
-                <header className="app-user-top-nav sticky top-0 z-20 h-14 shrink-0 backdrop-blur-xl">
-                    <div className="mx-auto flex h-full max-w-[1440px] items-stretch justify-between gap-5 px-4 sm:px-6 lg:px-8">
-                        <div className="flex min-w-0 items-center">
-                            <Link to="/" className="flex h-full shrink-0 items-center gap-2 text-sm font-semibold leading-none text-foreground/90 transition-colors hover:text-foreground">
-                                <span
-                                    className="size-5 shrink-0 bg-current"
-                                    style={{
-                                        mask: "url(/logo.svg) center / contain no-repeat",
-                                        WebkitMask: "url(/logo.svg) center / contain no-repeat",
+            <WorkspaceTopBarExtensionProvider>
+                <div className={cn("app-workspace-shell flex h-dvh min-h-0 w-full flex-col overflow-hidden", spatialWorkbench && "is-spatial", creationWorkspace && "is-creation-workspace", studioAurora && "is-studio-aurora")}>
+                    {!hideChrome && mobileSidebarExpanded ? <button type="button" className="app-workspace-sidebar-scrim lg:hidden" aria-label={t("shell.collapseSidebar")} onClick={() => setMobileSidebarExpanded(false)} /> : null}
+
+                    {showGlobalTopBar ? <BannerAnnouncementsSlider /> : null}
+
+                    <div className="app-workspace-main-row flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                        {!hideChrome ? (
+                            <aside className={cn("app-workspace-sidebar flex h-full shrink-0 flex-col overflow-hidden", mobileSidebarExpanded && "is-mobile-expanded", effectiveSidebarCollapsed && "is-collapsed")}>
+                                <WorkspaceSidebarNav
+                                    collapsed={effectiveSidebarCollapsed}
+                                    onNavigate={handleNavClick}
+                                    onOpenSearch={() => {
+                                        setMobileSidebarExpanded(false);
+                                        setPaletteOpen(true);
                                     }}
+                                    onExpand={expandDesktopSidebar}
+                                    onCollapse={collapseDesktopSidebar}
                                 />
-                                <span className="text-[15px] font-semibold">无限画布</span>
-                            </Link>
+                            </aside>
+                        ) : null}
 
-                            <button
-                                type="button"
-                                className="ml-3 inline-flex size-8 shrink-0 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground md:hidden"
-                                onClick={() => setMobileNavOpen(true)}
-                                aria-label="打开导航菜单"
-                                title="导航菜单"
-                            >
-                                <Menu className="size-5" />
-                            </button>
-
-                            <nav className="hide-scrollbar ml-7 hidden h-14 min-w-0 items-center gap-1 overflow-x-auto md:flex">
-                                {navigationTools.map((tool) => {
-                                    const Icon = tool.icon;
-                                    const active = tool.slug === activeToolSlug;
-                                    return (
-                                        <Link
-                                            key={tool.slug}
-                                            to={`/${tool.slug}`}
-                                            className={cn(
-                                                "app-top-nav-link relative flex h-9 shrink-0 items-center gap-2 rounded-md px-3 text-sm leading-6 transition-colors",
-                                                active
-                                                    ? "is-active font-medium text-foreground"
-                                                    : "text-foreground/55 hover:bg-foreground/[0.04] hover:text-foreground",
-                                            )}
-                                        >
-                                            <Icon className="size-4" />
-                                            <span className="truncate">{tool.label}</span>
-                                        </Link>
-                                    );
-                                })}
-                            </nav>
-                        </div>
-
-                        <div className="my-auto flex h-9 min-w-0 items-center justify-end gap-2 justify-self-end whitespace-nowrap">
-                            <UserStatusActions />
+                        <div className="app-workspace-stage relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                            {creationWorkspace || studioAurora ? (
+                                <div className={cn("creation-aurora-backdrop", studioAurora && "is-studio")} aria-hidden="true">
+                                    <span className="creation-aurora-orb is-1" />
+                                    <span className="creation-aurora-orb is-2" />
+                                    <span className="creation-aurora-orb is-3" />
+                                    <span className="creation-aurora-orb is-4" />
+                                    <span className="creation-aurora-frost" />
+                                </div>
+                            ) : null}
+                            {showGlobalTopBar ? <WorkspaceTopBar sidebarOpen={mobileViewport ? mobileSidebarExpanded : !effectiveSidebarCollapsed} onToggleSidebar={toggleSidebar} /> : null}
+                            <div className={cn("relative z-10 min-h-0 min-w-0 flex-1 overflow-hidden", showGlobalTopBar && "workspace-route-content")}>{children}</div>
                         </div>
                     </div>
-                </header>
-            ) : null}
 
-            <MobileNavDrawer open={mobileNavOpen} activeToolSlug={activeToolSlug} onClose={() => setMobileNavOpen(false)} />
-            <AppConfigModal />
-            <ModelSetupGuide hidden={pathname === "/login" || pathname === "/register" || pathname.startsWith("/admin")} />
+                    {paletteOpen && !teamWorkspace ? (
+                        <Suspense fallback={null}>
+                            <WorkspaceCommandPalette open onClose={() => setPaletteOpen(false)} />
+                        </Suspense>
+                    ) : null}
+                </div>
+            </WorkspaceTopBarExtensionProvider>
+            <WorkspaceWalletHost />
+            <WorkspaceStorageLimitNotice />
+            <GenerationSuccessNotifier />
+            <ModelSetupGuide hidden={episodeCut || pathname === "/login" || pathname === "/register" || pathname.startsWith("/admin") || pathname.startsWith("/teams")} />
         </>
     );
 }
